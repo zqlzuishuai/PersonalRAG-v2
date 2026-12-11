@@ -3,15 +3,20 @@ import { h, computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import { NButton, NDataTable, NTag } from 'naive-ui'
 import AppIcon from './AppIcon.vue'
+import { sourceTypeLabel } from '../data/sourceType.js'
 
 const props = defineProps({ documents: { type: Array, required: true }, query: Object, compact: Boolean })
 const emit = defineEmits(['preview'])
 const detailsRoute = (document) => ({ name: 'document', params: { documentId: document.id }, query: props.query })
 const formatDate = (value) => new Date(value).toLocaleDateString('zh-CN')
+const hasExternalSource = (document) => Boolean(document.source_type && document.source_type !== 'file')
 const columns=computed(()=>[
   {title:'资料名称',key:'title',minWidth:260,render:document=>h('div',{class:'desk-document'},[
     h('span',{class:'desk-file'},h(AppIcon,{name:'file',size:19})),
     h(NButton,{text:true,class:'desk-document-open',onClick:()=>emit('preview',document)},{default:()=>document.title}),
+    hasExternalSource(document)
+      ? h(NTag,{size:'small',bordered:false},{default:()=>sourceTypeLabel(document.source_type)})
+      : null,
   ])},
   {title:'标签',key:'tags',width:190,render:document=>document.tags?.length
     ?h('div',{class:'desk-tags'},document.tags.map(tag=>h(NTag,{size:'small',round:true,bordered:false},{default:()=>tag})))
@@ -31,7 +36,8 @@ const columns=computed(()=>[
         <span>{{ document.title }}</span>
       </button>
       <RouterLink class="desk-mobile-detail" :to="detailsRoute(document)" :aria-label="'管理版本 ' + document.title">管理版本</RouterLink>
-      <div v-if="document.updated_at || document.tags?.length" class="desk-mobile-meta">
+      <div v-if="hasExternalSource(document) || document.updated_at || document.tags?.length" class="desk-mobile-meta">
+        <NTag v-if="hasExternalSource(document)" size="small" :bordered="false">{{ sourceTypeLabel(document.source_type) }}</NTag>
         <time v-if="document.updated_at" :datetime="document.updated_at">{{ formatDate(document.updated_at) }} 更新</time>
         <ul v-if="document.tags?.length" class="desk-tags" aria-label="标签">
           <li v-for="tag in document.tags" :key="tag"><NTag size="small" round :bordered="false">{{ tag }}</NTag></li>

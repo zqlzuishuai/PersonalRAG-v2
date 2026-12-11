@@ -8,6 +8,7 @@ import LibraryTable from '../components/LibraryTable.vue'
 import LibrarySkeleton from '../components/LibrarySkeleton.vue'
 import { createFolderCache } from '../data/folderCache.js'
 import { libraryEmptyState, normalizeLibraryScope } from '../data/libraryScope.js'
+import { SOURCE_TYPE_OPTIONS, normalizeSourceTypeFilter, sourceTypeLabel } from '../data/sourceType.js'
 import { NConfigProvider, NButton, NInput, NSelect, NTag, NAlert, NEmpty } from 'naive-ui'
 
 const libraryTheme={
@@ -79,6 +80,7 @@ const listTitle = computed(() => {
 })
 const titleQuery = ref('')
 const tagQuery = ref('')
+const sourceType = ref('all')
 const selectedTags = computed(() => [...new Set(tagQuery.value.split(/\r?\n/).map(tag => tag.trim()).filter(Boolean))])
 const knownTags = ref([])
 const tagOptions = computed(() => [...new Set([...knownTags.value,...selectedTags.value])].map(tag => ({label:tag,value:tag})))
@@ -87,11 +89,11 @@ function selectTags(tags) {
   tagQuery.value = [...new Set((tags??[]).map(tag=>tag.trim()).filter(Boolean))].join('\n')
   applyFilters()
 }
-const filters = ref({ q: '', tags: [] })
+const filters = ref({ q: '', tags: [], sourceType: 'all' })
 const emptyState = computed(() => libraryEmptyState({
   scope: scope.value,
   folderId: currentFolder.value,
-  filtered: Boolean(filters.value.q || filters.value.tags.length),
+  filtered: Boolean(filters.value.q || filters.value.tags.length || filters.value.sourceType !== 'all'),
   childCount: folders.value.length,
 }))
 const filterError = ref('')
@@ -126,11 +128,12 @@ async function fetchFolders(parentId) {
 }
 
 function documentUrl(parentId) {
-  const { q, tags } = filters.value
+  const { q, tags, sourceType: activeSourceType } = filters.value
   const params = new URLSearchParams({ scope: scope.value, limit: String(PAGE_SIZE + 1), offset: String(offset.value) })
   if (parentId && scope.value !== 'all') params.set('folder_id', parentId)
   if (q) params.set('q', q)
   for (const tag of tags) params.append('tag', tag)
+  if (activeSourceType && activeSourceType !== 'all') params.set('source_type', activeSourceType)
   return '/api/documents?' + params
 }
 
@@ -141,7 +144,7 @@ function applyFilters() {
     return
   }
   filterError.value = ''
-  filters.value = { q: titleQuery.value.trim(), tags }
+  filters.value = { q: titleQuery.value.trim(), tags, sourceType: normalizeSourceTypeFilter(sourceType.value) }
   offset.value = 0
   loadDirectory(folderPath.value)
 }
@@ -149,6 +152,12 @@ function applyFilters() {
 function clearFilters() {
   titleQuery.value = ''
   tagQuery.value = ''
+  sourceType.value = 'all'
+  applyFilters()
+}
+
+function changeSourceType(value) {
+  sourceType.value = normalizeSourceTypeFilter(value)
   applyFilters()
 }
 
@@ -411,12 +420,13 @@ async function uploadDocument(event) {
       <div class="desk-filter-row">
         <NInput v-model:value="titleQuery" clearable placeholder="搜索资料标题" :input-props="{id:'document-query','aria-label':'标题关键词'}"><template #prefix><AppIcon name="search" :size="17"/></template></NInput>
         <NSelect :value="scope" class="desk-scope" aria-label="筛选范围" :options="scopeOptions" :input-props="{'aria-label':'筛选范围'}" :menu-props="{class:'library-naive-popup'}" @update:value="changeScope"/>
+        <NSelect :value="sourceType" class="desk-scope" aria-label="来源类型" :options="SOURCE_TYPE_OPTIONS" :input-props="{'aria-label':'来源类型'}" :menu-props="{class:'library-naive-popup'}" @update:value="changeSourceType"/>
         <NButton type="primary" attr-type="submit" aria-label="筛选资料">搜索</NButton>
         <NButton quaternary @click="clearFilters">重置</NButton>
       </div>
       <div class="desk-tag-row"><label for="document-tags">标签筛选</label><div class="desk-tag-control"><NSelect :value="selectedTags" :options="tagOptions" multiple filterable tag clearable :max-tag-count="3" :theme-overrides="{peers:{InternalSelectMenu:{height:'min(220px, 40dvh)'}}}" placeholder="选择或输入标签" :input-props="{id:'document-tags','aria-label':'标签筛选','aria-describedby':'tag-filter-hint'}" :menu-props="{class:'library-naive-popup'}" @update:value="selectTags"><template #action><span class="desk-tag-menu-hint">输入其他标签后按 Enter 添加</span></template></NSelect><span id="tag-filter-hint" class="desk-tag-hint">候选来自已浏览资料；多个标签同时匹配。</span></div></div>
       <p v-if="filterError" class="error" role="alert">{{filterError}}</p>
-      <Transition name="filter-tags"><div v-if="filters.q" class="filter-tags-region"><div class="filter-tags-clip"><div class="filter-tags"><NTag v-if="filters.q" size="small">标题：{{filters.q}}</NTag><NButton text size="tiny" @click="clearFilters">清除筛选</NButton></div></div></div></Transition>
+      <Transition name="filter-tags"><div v-if="filters.q || filters.sourceType !== 'all'" class="filter-tags-region"><div class="filter-tags-clip"><div class="filter-tags"><NTag v-if="filters.q" size="small">标题：{{filters.q}}</NTag><NTag v-if="filters.sourceType !== 'all'" size="small">来源：{{ sourceTypeLabel(filters.sourceType) }}</NTag><NButton text size="tiny" @click="clearFilters">清除筛选</NButton></div></div></div></Transition>
     </form>
     <NAlert v-if="loadError&&hasContent" class="desk-refresh-error" type="warning" :show-icon="false">刷新失败，保留上次结果：{{loadError}}</NAlert>
     <div class="state-region desk-content" :aria-busy="loading">
@@ -439,6 +449,16 @@ async function uploadDocument(event) {
     <WorkOverlay v-if="uploadOpen" title="上传新资料" description="上传到当前目录，同名文件会创建独立资料。" :busy="uploading" :dirty="uploadDirty" @close="uploadOpen=false;uploadDirty=false"><form id="upload-form" @submit.prevent="uploadDocument"><div class="upload-drop"><AppIcon name="upload"/><label for="upload-file">选择原文文件</label><input id="upload-file" name="file" type="file" accept=".txt,.md" required :disabled="uploading" @change="uploadDirty=!!$event.target.files?.length"/><small>UTF-8 TXT / Markdown · 最大 10 MiB</small></div><p>上传后，在版本详情中手动处理即可检索正文。</p><p v-if="uploadError" class="error" role="alert">{{uploadError}}</p></form><template #footer="{close}"><button type="button" :disabled="uploading" @click="close">取消</button><button type="submit" form="upload-form" class="primary" :disabled="uploading">{{uploading?'正在上传…':'上传文件'}}</button></template></WorkOverlay>
     <WorkOverlay v-if="moving" title="移动文件夹" :description="moving.folder.name" :busy="moving.saving" :dirty="moving.trail.length>0" @close="moving=null"><form id="folder-move" @submit.prevent="submitFolderMove"><p>目标：{{['资料库',...moving.trail.map(folder=>folder.name)].join(' / ')}}</p><button v-if="moving.trail.length" type="button" :disabled="moving.loading||moving.saving" @click="browseMoveTargets(moving.trail.slice(0,-1))">上一级</button><p v-if="moving.loading" role="status">正在读取文件夹…</p><ul v-else><li v-for="folder in moving.children" :key="folder.id"><button type="button" @click="browseMoveTargets([...moving.trail,folder])">{{folder.name}}<AppIcon name="chevron" :size="16"/></button></li></ul><p v-if="!moving.loading&&!moving.children.length" class="empty">此目录没有可选的子文件夹。</p><p v-if="moving.error" class="error" role="alert">{{moving.error}}</p></form><template #footer="{close}"><button type="button" :disabled="moving.saving" @click="close">取消</button><button type="submit" form="folder-move" class="primary" :disabled="moving.loading||moving.saving">{{moving.saving?'正在移动…':'移到此处'}}</button></template></WorkOverlay>
     <WorkOverlay v-if="recycleTarget" kind="modal" title="将文件夹移入回收站？" :busy="recycling" @close="recycleTarget=null"><p>「{{recycleTarget.name}}」及其子目录和资料将一起移入回收站。之后可以恢复同批回收的内容。</p><p v-if="recycleError" class="error" role="alert">{{recycleError}}</p><template #footer="{close}"><button type="button" :disabled="recycling" @click="close">取消</button><button type="button" class="danger" :disabled="recycling" @click="recycleFolder">{{recycling?'正在回收…':'移入回收站'}}</button></template></WorkOverlay>
-    <WorkOverlay v-if="peek" title="资料速览" @close="peek=null"><div class="preview-title"><AppIcon name="file"/><h3>{{peek.title}}</h3></div><dl class="description-grid"><div><dt>标签</dt><dd><span v-for="tag in peek.tags" :key="tag" class="tag">{{tag}}</span><span v-if="!peek.tags?.length">未添加标签</span></dd></div><div><dt>更新时间</dt><dd>{{new Date(peek.updated_at).toLocaleString('zh-CN')}}</dd></div></dl><div class="preview-section"><h3>最近版本</h3><p v-if="peekLoading" role="status">正在读取版本…</p><div v-else-if="peekError"><p class="error" role="alert">{{peekError}}</p><button type="button" @click="quickView(peek)">重新读取</button></div><ul v-else><li v-for="version in peekVersions" :key="version.id" class="version-mini"><span>v{{version.version_no}} <span v-if="version.id===peek.latest_version_id" class="badge">最新上传</span></span><small>{{version.byte_size.toLocaleString('zh-CN')}} 字节</small></li><li v-if="!peekVersions.length" class="empty">尚无原文版本。</li></ul></div><template #footer="{close}"><button type="button" @click="close">关闭</button><RouterLink class="button-link primary" :to="{name:'document',params:{documentId:peek.id},query:route.query}">打开完整详情 <AppIcon name="external" :size="15"/></RouterLink></template></WorkOverlay>
+    <WorkOverlay v-if="peek" title="资料速览" @close="peek=null"><div class="preview-title"><AppIcon name="file"/><h3>{{peek.title}}</h3></div><dl class="description-grid"><div><dt>来源类型</dt><dd>{{sourceTypeLabel(peek.source_type)}}</dd></div><div><dt>标签</dt><dd><span v-for="tag in peek.tags" :key="tag" class="tag">{{tag}}</span><span v-if="!peek.tags?.length">未添加标签</span></dd></div><div><dt>更新时间</dt><dd>{{new Date(peek.updated_at).toLocaleString('zh-CN')}}</dd></div></dl><div class="preview-section"><h3>最近版本</h3><p v-if="peekLoading" role="status">正在读取版本…</p><div v-else-if="peekError"><p class="error" role="alert">{{peekError}}</p><button type="button" @click="quickView(peek)">重新读取</button></div><ul v-else><li v-for="version in peekVersions" :key="version.id" class="version-mini"><span>v{{version.version_no}} <span v-if="version.id===peek.latest_version_id" class="badge">最新上传</span></span><small>{{version.byte_size.toLocaleString('zh-CN')}} 字节</small></li><li v-if="!peekVersions.length" class="empty">尚无原文版本。</li></ul></div><template #footer="{close}"><button type="button" @click="close">关闭</button><RouterLink class="button-link primary" :to="{name:'document',params:{documentId:peek.id},query:route.query}">打开完整详情 <AppIcon name="external" :size="15"/></RouterLink></template></WorkOverlay>
   </NConfigProvider>
 </template>
+<style>
+.library-naive .desk-filter-row {
+  grid-template-columns: minmax(140px, 1fr) 168px 132px auto auto;
+}
+@media (max-width: 760px) {
+  .library-naive .desk-filter-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto auto;
+  }
+}
+</style>
