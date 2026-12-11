@@ -1,17 +1,29 @@
 """原文上传：每个版本保存独立的、不可覆盖的文件。"""
+import json
 import mimetypes
 import os
 import re
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from config import Settings, load_settings
 from db import lock_folder_tree, user_transaction
+
+
+ALLOWED_SOURCE_TYPES = frozenset({"conversation", "file", "web"})
+ALLOWED_INGEST_MEDIA_TYPES = {
+    "text/markdown": ".md",
+    "text/plain": ".txt",
+}
+MAX_INGEST_BYTES = 10 * 1024 * 1024
+MAX_METADATA_BYTES = 32 * 1024
 
 
 @dataclass(frozen=True)
@@ -41,6 +53,30 @@ class DocumentContentUnavailableError(Exception):
 
 class UnsupportedDocumentContentError(Exception):
     """The stored original cannot be displayed as UTF-8 text."""
+
+
+class SourceDocumentDeletedError(ValueError):
+    """目标外部来源文档当前位于回收站，拒绝静默覆盖或复活。"""
+
+    def __init__(self, document_id: UUID, message: str = "该外部来源文档位于回收站中，请先恢复或忽略"):
+        super().__init__(message)
+        self.document_id = document_id
+
+
+@dataclass(frozen=True)
+class SourceUpsertResult:
+    """外部来源文档幂等写入的结果。"""
+
+    document_id: UUID
+    version_id: UUID
+    version_no: int
+    raw_sha256: str
+    storage_key: str
+    source_type: str
+    source_key: str
+    created_document: bool
+    created_version: bool
+    is_published: bool
 
 
 def compute_file_hash(content_bin: bytes) -> str:
@@ -255,6 +291,409 @@ def upload_bytes(
     return result
 
 
+def _validate_source_type(source_type: str) -> str:
+    if not isinstance(source_type, str):
+        raise TypeError("source_type必须是字符串")
+    if source_type not in ALLOWED_SOURCE_TYPES:
+        raise ValueError("不支持的source_type")
+    return source_type
+
+
+def _validate_source_key(source_key: str) -> str:
+    if not isinstance(source_key, str):
+        raise TypeError("source_key必须是字符串")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in source_key):
+        raise ValueError("source_key不能包含控制字符")
+    clean = source_key.strip()
+    if not 1 <= len(clean) <= 255:
+        raise ValueError("source_key长度必须在1~255之间")
+    return clean
+
+
+def _validate_title(title: str) -> str:
+    if not isinstance(title, str):
+        raise TypeError("title必须是字符串")
+    if "\x00" in title:
+        raise ValueError("title不能包含空字节")
+    clean = title.strip()
+    if not 1 <= len(clean) <= 200:
+        raise ValueError("title长度必须在1~200之间")
+    return clean
+
+
+def _validate_ingest_content(content: str) -> bytes:
+    if not isinstance(content, str):
+        raise TypeError("content必须是字符串")
+    if "\x00" in content:
+        raise ValueError("content不能包含空字节")
+    try:
+        content_bytes = content.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValueError("content必须是有效的UTF-8文本") from error
+    if len(content_bytes) > MAX_INGEST_BYTES:
+        raise ValueError(f"content编码后不能超过{MAX_INGEST_BYTES}字节")
+    return content_bytes
+
+
+def _validate_media_type(media_type: str) -> str:
+    if not isinstance(media_type, str):
+        raise TypeError("media_type必须是字符串")
+    clean = media_type.strip().lower()
+    if clean not in ALLOWED_INGEST_MEDIA_TYPES:
+        raise ValueError("media_type仅支持text/markdown或text/plain")
+    return clean
+
+
+def _validate_ingest_tags(tags: list[str] | None) -> list[str] | None:
+    if tags is None:
+        return None
+    if not isinstance(tags, list):
+        raise TypeError("tags必须是字符串列表")
+    clean_tags = []
+    for tag in tags:
+        if not isinstance(tag, str):
+            raise TypeError("标签必须是字符串")
+        if "\x00" in tag:
+            raise ValueError("标签不能包含空字节")
+        clean = tag.strip()
+        if not 1 <= len(clean) <= 50:
+            raise ValueError("标签长度必须在1~50之间")
+        clean_tags.append(clean)
+    unique_tags = list(dict.fromkeys(clean_tags))
+    if len(unique_tags) > 50:
+        raise ValueError("tags最多50个")
+    return unique_tags
+
+
+def _contains_null_byte(value) -> bool:
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, dict):
+        return any(_contains_null_byte(k) or _contains_null_byte(v) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_null_byte(item) for item in value)
+    return False
+
+
+def _validate_metadata(metadata: dict | None) -> dict | None:
+    if metadata is None:
+        return None
+    if not isinstance(metadata, dict):
+        raise TypeError("metadata必须是字典")
+    if _contains_null_byte(metadata):
+        raise ValueError("metadata不能包含空字节")
+    try:
+        serialized = json.dumps(metadata, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as error:
+        raise ValueError("metadata必须是合法的JSON对象") from error
+    if len(serialized.encode("utf-8")) > MAX_METADATA_BYTES:
+        raise ValueError(f"metadata序列化后不能超过{MAX_METADATA_BYTES}字节")
+    return json.loads(serialized)
+
+
+def _validate_source_modified_at(source_modified_at: datetime | None) -> datetime | None:
+    if source_modified_at is None:
+        return None
+    if not isinstance(source_modified_at, datetime):
+        raise TypeError("source_modified_at必须是datetime")
+    if source_modified_at.tzinfo is None or source_modified_at.utcoffset() is None:
+        raise ValueError("source_modified_at必须包含时区信息")
+    return source_modified_at
+
+
+def _validate_optional_uuid(value: UUID | None, field_name: str) -> UUID | None:
+    if value is None:
+        return None
+    if isinstance(value, UUID):
+        return value
+    if isinstance(value, str):
+        return UUID(value)
+    raise TypeError(f"{field_name}必须是UUID")
+
+
+def _build_document_update(
+    *,
+    latest_version_id: UUID | None = None,
+    title: str | None = None,
+    tags: list[str] | None = None,
+    metadata: dict | None = None,
+) -> tuple[str, tuple]:
+    assignments = []
+    params = []
+    if latest_version_id is not None:
+        assignments.append("latest_version_id = %s")
+        params.append(latest_version_id)
+    if title is not None:
+        assignments.append("title = %s")
+        params.append(title)
+    if tags is not None:
+        assignments.append("tags = %s")
+        params.append(tags)
+    if metadata is not None:
+        assignments.append("metadata = %s")
+        params.append(Jsonb(metadata))
+    return ", ".join(assignments), tuple(params)
+
+
+def upsert_source_document(
+    settings: Settings,
+    user_id: UUID,
+    *,
+    source_type: str,
+    source_key: str,
+    title: str,
+    content: str,
+    media_type: str = "text/markdown",
+    folder_id: UUID | None = None,
+    tags: list[str] | None = None,
+    metadata: dict | None = None,
+    source_modified_at: datetime | None = None,
+) -> SourceUpsertResult:
+    """按 (user_id, source_type, source_key) 幂等写入外部来源文档。"""
+    user_id = UUID(str(user_id))
+    source_type = _validate_source_type(source_type)
+    source_key = _validate_source_key(source_key)
+    clean_title = _validate_title(title)
+    content_bytes = _validate_ingest_content(content)
+    media_type = _validate_media_type(media_type)
+    folder_id = _validate_optional_uuid(folder_id, "folder_id")
+    clean_tags = _validate_ingest_tags(tags)
+    clean_metadata = _validate_metadata(metadata)
+    source_modified_at = _validate_source_modified_at(source_modified_at)
+
+    file_hash = compute_file_hash(content_bytes)
+    root = settings.raw_storage_dir.resolve()
+
+    with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        doc = cur.execute(
+            "SELECT id, latest_version_id, active_run_id, deleted_at "
+            "FROM rag.documents "
+            "WHERE user_id = %s AND source_type = %s AND source_key = %s "
+            "FOR UPDATE",
+            (user_id, source_type, source_key),
+        ).fetchone()
+
+        if doc is None:
+            if folder_id is not None:
+                lock_folder_tree(conn, user_id)
+                folder_row = conn.execute(
+                    "SELECT id FROM rag.folders WHERE id = %s AND user_id = %s AND deleted_at IS NULL",
+                    (folder_id, user_id),
+                ).fetchone()
+                if not folder_row:
+                    raise FolderNotFoundError("指定的文件夹不存在或不属于当前用户")
+
+            candidate_id = uuid4()
+            inserted = cur.execute(
+                "INSERT INTO rag.documents "
+                "(id, folder_id, user_id, title, source_type, source_key, tags, metadata) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (user_id, source_type, source_key) DO NOTHING "
+                "RETURNING id",
+                (
+                    candidate_id,
+                    folder_id,
+                    user_id,
+                    clean_title,
+                    source_type,
+                    source_key,
+                    clean_tags if clean_tags is not None else [],
+                    Jsonb(clean_metadata if clean_metadata is not None else {}),
+                ),
+            ).fetchone()
+            if inserted is not None:
+                created_document = True
+                doc = {
+                    "id": inserted["id"],
+                    "latest_version_id": None,
+                    "active_run_id": None,
+                    "deleted_at": None,
+                }
+            else:
+                created_document = False
+                doc = cur.execute(
+                    "SELECT id, latest_version_id, active_run_id, deleted_at "
+                    "FROM rag.documents "
+                    "WHERE user_id = %s AND source_type = %s AND source_key = %s "
+                    "FOR UPDATE",
+                    (user_id, source_type, source_key),
+                ).fetchone()
+                if doc is None:
+                    raise RuntimeError("外部来源文档并发写入冲突后读取失败")
+        else:
+            created_document = False
+
+        if doc["deleted_at"] is not None:
+            raise SourceDocumentDeletedError(doc["id"])
+
+        latest = None
+        if not created_document:
+            latest = cur.execute(
+                "SELECT id, version_no, raw_sha256, storage_key "
+                "FROM rag.document_versions "
+                "WHERE document_id = %s AND user_id = %s "
+                "ORDER BY version_no DESC LIMIT 1",
+                (doc["id"], user_id),
+            ).fetchone()
+
+        is_published = doc["active_run_id"] is not None
+        if latest is not None and latest["raw_sha256"] == file_hash:
+            previous_path = storage_path(root, latest["storage_key"])
+            try:
+                existing_bytes = previous_path.read_bytes()
+            except OSError as error:
+                raise DocumentContentUnavailableError("已有版本的原文文件缺失或不可读") from error
+            if compute_file_hash(existing_bytes) != file_hash:
+                raise DocumentContentUnavailableError("已有版本的原文哈希不匹配，需要先检查历史文件")
+
+            set_clause, update_params = _build_document_update(
+                latest_version_id=latest["id"] if doc["latest_version_id"] != latest["id"] else None,
+                title=clean_title,
+                tags=clean_tags,
+                metadata=clean_metadata,
+            )
+            cur.execute(
+                f"UPDATE rag.documents SET {set_clause} WHERE id = %s AND user_id = %s",
+                (*update_params, doc["id"], user_id),
+            )
+            return SourceUpsertResult(
+                document_id=doc["id"],
+                version_id=latest["id"],
+                version_no=latest["version_no"],
+                raw_sha256=file_hash,
+                storage_key=latest["storage_key"],
+                source_type=source_type,
+                source_key=source_key,
+                created_document=False,
+                created_version=False,
+                is_published=is_published,
+            )
+
+        version_id = uuid4()
+        version_no = latest["version_no"] + 1 if latest else 1
+        suffix = ALLOWED_INGEST_MEDIA_TYPES[media_type]
+        key = f"{user_id}/{doc['id']}/{version_id}{suffix}"
+        destination = storage_path(root, key)
+        save_snapshot(destination, content_bytes)
+        try:
+            cur.execute(
+                "INSERT INTO rag.document_versions "
+                "(id, user_id, document_id, version_no, raw_sha256, storage_key, media_type, byte_size, source_modified_at, metadata) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (
+                    version_id,
+                    user_id,
+                    doc["id"],
+                    version_no,
+                    file_hash,
+                    key,
+                    media_type,
+                    len(content_bytes),
+                    source_modified_at,
+                    Jsonb(clean_metadata if clean_metadata is not None else {}),
+                ),
+            )
+            set_clause, update_params = _build_document_update(
+                latest_version_id=version_id,
+                title=None if created_document else clean_title,
+                tags=None if created_document else clean_tags,
+                metadata=None if created_document else clean_metadata,
+            )
+            cur.execute(
+                f"UPDATE rag.documents SET {set_clause} WHERE id = %s AND user_id = %s",
+                (*update_params, doc["id"], user_id),
+            )
+        except BaseException as error:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                error.add_note(f"清理本次原文失败：{cleanup_error}")
+            raise
+
+        return SourceUpsertResult(
+            document_id=doc["id"],
+            version_id=version_id,
+            version_no=version_no,
+            raw_sha256=file_hash,
+            storage_key=key,
+            source_type=source_type,
+            source_key=source_key,
+            created_document=created_document,
+            created_version=True,
+            is_published=is_published,
+        )
+
+
+def get_source_documents_status(
+    settings: Settings,
+    user_id: UUID,
+    *,
+    source_type: str,
+    source_keys: list[str],
+) -> list[dict]:
+    """批量查询指定 source_type 下外部来源文档的最新状态，按输入去重顺序返回。"""
+    user_id = UUID(str(user_id))
+    source_type = _validate_source_type(source_type)
+    if not isinstance(source_keys, list):
+        raise TypeError("source_keys必须是字符串列表")
+    clean_keys = list(dict.fromkeys(_validate_source_key(key) for key in source_keys))
+    if not 1 <= len(clean_keys) <= 100:
+        raise ValueError("source_keys数量必须在1~100之间")
+
+    with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute(
+            """
+            SELECT d.source_key,
+                   d.id AS document_id,
+                   d.deleted_at,
+                   d.latest_version_id,
+                   v.version_no AS latest_version_no,
+                   v.raw_sha256,
+                   v.source_modified_at,
+                   (d.active_run_id IS NOT NULL) AS is_published
+            FROM rag.documents AS d
+            LEFT JOIN rag.document_versions AS v
+              ON v.id = d.latest_version_id AND v.user_id = d.user_id
+            WHERE d.user_id = %s
+              AND d.source_type = %s
+              AND d.source_key = ANY(%s)
+            """,
+            (user_id, source_type, clean_keys),
+        ).fetchall()
+
+    by_key = {row["source_key"]: row for row in rows}
+    results = []
+    for key in clean_keys:
+        row = by_key.get(key)
+        if row is None:
+            results.append({
+                "source_key": key,
+                "exists": False,
+                "deleted": False,
+                "deleted_at": None,
+                "document_id": None,
+                "latest_version_id": None,
+                "latest_version_no": None,
+                "raw_sha256": None,
+                "source_modified_at": None,
+                "is_published": False,
+            })
+        else:
+            results.append({
+                "source_key": key,
+                "exists": True,
+                "deleted": row["deleted_at"] is not None,
+                "deleted_at": row["deleted_at"],
+                "document_id": row["document_id"],
+                "latest_version_id": row["latest_version_id"],
+                "latest_version_no": row["latest_version_no"],
+                "raw_sha256": row["raw_sha256"],
+                "source_modified_at": row["source_modified_at"],
+                "is_published": bool(row["is_published"]),
+            })
+    return results
+
+
 def list_documents(
     settings: Settings,
     user_id: UUID,
@@ -265,6 +704,7 @@ def list_documents(
     scope: str = "folder",
     q: str | None = None,
     tags: list[str] | None = None,
+    source_type: str | None = None,
 ) -> list[dict]:
     """列出未删除的资料，可按目录范围、标题和标签筛选。
 
@@ -277,6 +717,7 @@ def list_documents(
         scope: 查询范围，可选 ``folder``、``subtree`` 或 ``all``。
         q: 按标题筛选的关键词。
         tags: 按标签筛选的标签列表。
+        source_type: 按来源类型筛选（``conversation``、``file`` 或 ``web``）。
 
     Returns:
         未删除的资料的字典列表。
@@ -302,6 +743,12 @@ def list_documents(
         not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags)
     ):
         raise TypeError("tags必须是字符串列表")
+    if source_type is not None:
+        if not isinstance(source_type, str):
+            raise TypeError("source_type必须是字符串")
+        source_type = source_type.strip()
+        if source_type and source_type not in ALLOWED_SOURCE_TYPES:
+            raise ValueError("不支持的source_type")
 
     params = {"user_id": user_id, "limit": limit, "offset": offset}
     conditions = ["d.user_id = %(user_id)s", "d.deleted_at IS NULL"]
@@ -342,10 +789,14 @@ def list_documents(
         params["tags"] = clean_tags
         conditions.append("d.tags @> %(tags)s::text[]")
 
+    if source_type:
+        params["source_type"] = source_type
+        conditions.append("d.source_type = %(source_type)s")
+
     where = " AND ".join(conditions)
     query = f"""
         {cte}
-        SELECT d.id, d.title, d.folder_id, d.tags, d.source_type,
+        SELECT d.id, d.title, d.folder_id, d.tags, d.source_type, d.metadata,
                d.latest_version_id, d.active_run_id, d.updated_at
         FROM rag.documents AS d
         WHERE {where}
@@ -677,6 +1128,8 @@ def get_document(
                 folder_id,
                 tags,
                 source_type,
+                source_key,
+                metadata,
                 latest_version_id,
                 active_run_id,
                 created_at,
