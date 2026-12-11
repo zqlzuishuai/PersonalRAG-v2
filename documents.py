@@ -384,9 +384,10 @@ def _validate_metadata(metadata: dict | None) -> dict | None:
         raise ValueError("metadata不能包含空字节")
     try:
         serialized = json.dumps(metadata, ensure_ascii=False, allow_nan=False)
-    except (TypeError, ValueError) as error:
+        encoded_size = len(serialized.encode("utf-8"))
+    except (TypeError, ValueError, UnicodeEncodeError) as error:
         raise ValueError("metadata必须是合法的JSON对象") from error
-    if len(serialized.encode("utf-8")) > MAX_METADATA_BYTES:
+    if encoded_size > MAX_METADATA_BYTES:
         raise ValueError(f"metadata序列化后不能超过{MAX_METADATA_BYTES}字节")
     return json.loads(serialized)
 
@@ -466,7 +467,7 @@ def upsert_source_document(
 
     with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         doc = cur.execute(
-            "SELECT id, latest_version_id, active_run_id, deleted_at "
+            "SELECT id, title, tags, metadata, latest_version_id, active_run_id, deleted_at "
             "FROM rag.documents "
             "WHERE user_id = %s AND source_type = %s AND source_key = %s "
             "FOR UPDATE",
@@ -484,6 +485,8 @@ def upsert_source_document(
                     raise FolderNotFoundError("指定的文件夹不存在或不属于当前用户")
 
             candidate_id = uuid4()
+            initial_tags = clean_tags if clean_tags is not None else []
+            initial_metadata = clean_metadata if clean_metadata is not None else {}
             inserted = cur.execute(
                 "INSERT INTO rag.documents "
                 "(id, folder_id, user_id, title, source_type, source_key, tags, metadata) "
@@ -497,14 +500,17 @@ def upsert_source_document(
                     clean_title,
                     source_type,
                     source_key,
-                    clean_tags if clean_tags is not None else [],
-                    Jsonb(clean_metadata if clean_metadata is not None else {}),
+                    initial_tags,
+                    Jsonb(initial_metadata),
                 ),
             ).fetchone()
             if inserted is not None:
                 created_document = True
                 doc = {
                     "id": inserted["id"],
+                    "title": clean_title,
+                    "tags": initial_tags,
+                    "metadata": initial_metadata,
                     "latest_version_id": None,
                     "active_run_id": None,
                     "deleted_at": None,
@@ -512,7 +518,7 @@ def upsert_source_document(
             else:
                 created_document = False
                 doc = cur.execute(
-                    "SELECT id, latest_version_id, active_run_id, deleted_at "
+                    "SELECT id, title, tags, metadata, latest_version_id, active_run_id, deleted_at "
                     "FROM rag.documents "
                     "WHERE user_id = %s AND source_type = %s AND source_key = %s "
                     "FOR UPDATE",
@@ -548,14 +554,19 @@ def upsert_source_document(
 
             set_clause, update_params = _build_document_update(
                 latest_version_id=latest["id"] if doc["latest_version_id"] != latest["id"] else None,
-                title=clean_title,
-                tags=clean_tags,
-                metadata=clean_metadata,
+                title=clean_title if doc["title"] != clean_title else None,
+                tags=clean_tags if (clean_tags is not None and doc["tags"] != clean_tags) else None,
+                metadata=(
+                    clean_metadata
+                    if (clean_metadata is not None and doc["metadata"] != clean_metadata)
+                    else None
+                ),
             )
-            cur.execute(
-                f"UPDATE rag.documents SET {set_clause} WHERE id = %s AND user_id = %s",
-                (*update_params, doc["id"], user_id),
-            )
+            if set_clause:
+                cur.execute(
+                    f"UPDATE rag.documents SET {set_clause} WHERE id = %s AND user_id = %s",
+                    (*update_params, doc["id"], user_id),
+                )
             return SourceUpsertResult(
                 document_id=doc["id"],
                 version_id=latest["id"],
@@ -636,9 +647,9 @@ def get_source_documents_status(
     source_type = _validate_source_type(source_type)
     if not isinstance(source_keys, list):
         raise TypeError("source_keys必须是字符串列表")
-    clean_keys = list(dict.fromkeys(_validate_source_key(key) for key in source_keys))
-    if not 1 <= len(clean_keys) <= 100:
+    if not 1 <= len(source_keys) <= 100:
         raise ValueError("source_keys数量必须在1~100之间")
+    clean_keys = list(dict.fromkeys(_validate_source_key(key) for key in source_keys))
 
     with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
         rows = cur.execute(

@@ -45,6 +45,7 @@ class FakeIngestStore:
         self.conflict_once = False
         self.conflict_deleted = False
         self.fail_on_version_insert = False
+        self.document_update_count = 0
 
     def add_folder(self, folder_id: UUID, *, deleted: bool = False):
         self.folders[folder_id] = {
@@ -76,6 +77,18 @@ class FakeIngestConnection:
         cur.execute(sql, params)
         return cur
 
+    @staticmethod
+    def _project_doc_columns(compact: str, doc: dict) -> dict:
+        before_from = compact.split(" FROM rag.documents", 1)[0]
+        select_clause = before_from.rsplit("SELECT ", 1)[1]
+        projected = {}
+        for item in select_clause.split(","):
+            expr = item.strip()
+            if expr.startswith("d."):
+                expr = expr[2:]
+            projected[expr] = copy.deepcopy(doc[expr])
+        return projected
+
     def _execute(self, sql, params):
         compact = " ".join(sql.split())
         if compact.startswith("SELECT pg_advisory_xact_lock"):
@@ -88,7 +101,10 @@ class FakeIngestConnection:
                 return [(folder_id,)]
             return []
 
-        if compact.startswith("SELECT id, latest_version_id, active_run_id, deleted_at FROM rag.documents"):
+        if (
+            "FROM rag.documents WHERE user_id = %s AND source_type = %s AND source_key = %s"
+            in compact
+        ):
             user_id, source_type, source_key = params
             for doc in self.store.documents.values():
                 if (
@@ -96,14 +112,7 @@ class FakeIngestConnection:
                     and doc["source_type"] == source_type
                     and doc["source_key"] == source_key
                 ):
-                    return [
-                        {
-                            "id": doc["id"],
-                            "latest_version_id": doc["latest_version_id"],
-                            "active_run_id": doc["active_run_id"],
-                            "deleted_at": doc["deleted_at"],
-                        }
-                    ]
+                    return [self._project_doc_columns(compact, doc)]
             return []
 
         if compact.startswith("INSERT INTO rag.documents") and "ON CONFLICT" in compact:
@@ -194,15 +203,13 @@ class FakeIngestConnection:
             return []
 
         if compact.startswith("UPDATE rag.documents SET"):
+            self.store.document_update_count += 1
             doc_id = params[-2]
             doc = self.store.documents[doc_id]
-            if "latest_version_id = %s" in compact:
-                doc["latest_version_id"] = params[0]
-            if "title = %s" in compact:
-                set_part = compact.split("SET ", 1)[1].split(" WHERE ", 1)[0]
-                cols = [item.split("=")[0].strip() for item in set_part.split(",")]
-                for col, val in zip(cols, params[:-2]):
-                    doc[col] = val.obj if hasattr(val, "obj") else val
+            set_part = compact.split("SET ", 1)[1].split(" WHERE ", 1)[0]
+            cols = [item.split("=")[0].strip() for item in set_part.split(",")]
+            for col, val in zip(cols, params[:-2]):
+                doc[col] = copy.deepcopy(val.obj if hasattr(val, "obj") else val)
             doc["updated_at"] = datetime.now(timezone.utc)
             return []
 
@@ -235,14 +242,14 @@ class FakeIngestConnection:
                     continue
                 if "source_type" in params and doc["source_type"] != params["source_type"]:
                     continue
-                rows.append(dict(doc))
+                rows.append(self._project_doc_columns(compact, doc))
             return rows
 
         if "FROM rag.documents WHERE user_id=%s AND id=%s AND deleted_at IS NULL" in compact:
             user_id, doc_id = params
             doc = self.store.documents.get(doc_id)
             if doc and doc["user_id"] == user_id and doc["deleted_at"] is None:
-                return [dict(doc)]
+                return [self._project_doc_columns(compact, doc)]
             return []
 
         raise AssertionError(f"Unexpected SQL in fake store: {compact}")
@@ -554,6 +561,12 @@ class IngestServiceTests(unittest.TestCase):
                 self.user,
                 **{**base_kwargs, "metadata": {"nan": float("nan")}},
             )
+        with self.assertRaises(ValueError):
+            documents.upsert_source_document(
+                self.settings,
+                self.user,
+                **{**base_kwargs, "metadata": {"surrogate": "\ud800"}},
+            )
         with patch.object(documents, "MAX_METADATA_BYTES", 16):
             with self.assertRaises(ValueError):
                 documents.upsert_source_document(
@@ -635,6 +648,13 @@ class IngestServiceTests(unittest.TestCase):
                 source_type="conversation",
                 source_keys=[f"k:{i}" for i in range(101)],
             )
+        with self.assertRaises(ValueError):
+            documents.get_source_documents_status(
+                self.settings,
+                self.user,
+                source_type="conversation",
+                source_keys=["k:dup"] * 101,
+            )
 
         convs = documents.list_documents(
             self.settings,
@@ -644,6 +664,7 @@ class IngestServiceTests(unittest.TestCase):
         )
         self.assertEqual([d["title"] for d in convs], ["会话 A"])
         self.assertEqual(convs[0]["metadata"], {"provider": "dsh"})
+        self.assertNotIn("source_key", convs[0])
 
         all_docs = documents.list_documents(
             self.settings,
@@ -665,3 +686,57 @@ class IngestServiceTests(unittest.TestCase):
         self.assertEqual(detail["source_key"], "dsh:a/1")
         self.assertEqual(detail["source_type"], "conversation")
         self.assertEqual(detail["metadata"], {"provider": "dsh"})
+
+    def test_upsert_identical_retry_skips_document_update_and_preserves_updated_at(self):
+        first = documents.upsert_source_document(
+            self.settings,
+            self.user,
+            source_type="conversation",
+            source_key="dsh:--home--/noop",
+            title="幂等会话",
+            content="same body",
+            tags=["a", "b"],
+            metadata={"provider": "dsh", "turn_count": 2},
+        )
+        initial_updated_at = self.store.documents[first.document_id]["updated_at"]
+        self.store.document_update_count = 0
+
+        # 完全相同的重复同步（包含未传 tags/metadata 以及显式传入相同 tags/metadata）
+        retry_omitted = documents.upsert_source_document(
+            self.settings,
+            self.user,
+            source_type="conversation",
+            source_key="dsh:--home--/noop",
+            title="幂等会话",
+            content="same body",
+        )
+        retry_exact = documents.upsert_source_document(
+            self.settings,
+            self.user,
+            source_type="conversation",
+            source_key="dsh:--home--/noop",
+            title="幂等会话",
+            content="same body",
+            tags=["a", "b"],
+            metadata={"provider": "dsh", "turn_count": 2},
+        )
+        self.assertFalse(retry_omitted.created_version)
+        self.assertFalse(retry_exact.created_version)
+        self.assertEqual(self.store.document_update_count, 0)
+        self.assertEqual(self.store.documents[first.document_id]["updated_at"], initial_updated_at)
+
+        # 内容不变但仅 metadata 变化时应触发更新
+        documents.upsert_source_document(
+            self.settings,
+            self.user,
+            source_type="conversation",
+            source_key="dsh:--home--/noop",
+            title="幂等会话",
+            content="same body",
+            metadata={"provider": "dsh", "turn_count": 3},
+        )
+        self.assertEqual(self.store.document_update_count, 1)
+        self.assertEqual(
+            self.store.documents[first.document_id]["metadata"],
+            {"provider": "dsh", "turn_count": 3},
+        )
