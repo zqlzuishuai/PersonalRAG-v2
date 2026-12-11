@@ -70,6 +70,10 @@ class ProfileRunNotFoundError(ValueError):
     """提取任务不存在或不属于当前用户。"""
 
 
+class ProfileExtractionExecutionError(RuntimeError):
+    """画像提取模型调用或响应解析失败。"""
+
+
 class _NoReadableSourceDocumentsError(ValueError):
     """内部标记：选中文档均不可读或为空正文。"""
 
@@ -458,7 +462,7 @@ def _sanitize_error_summary(exc: BaseException) -> str:
     exc_name = type(exc).__name__.lower()
     if isinstance(exc, TimeoutError) or "timeout" in exc_name:
         return "模型请求超时，请稍后重试"
-    if isinstance(exc, ValueError):
+    if isinstance(exc, (ValueError, TypeError)):
         return "模型输出格式解析失败或输入无效，请稍后重试或调整提取规则"
     return "画像提取执行失败，请检查模型配置或稍后重试"
 
@@ -691,7 +695,7 @@ def _mark_run_failed(
     user_id: UUID,
     run_id: UUID,
     exc: BaseException,
-) -> None:
+) -> str:
     error_code = "ValueError" if isinstance(exc, _NoReadableSourceDocumentsError) else type(exc).__name__
     error_summary = _sanitize_error_summary(exc)
     try:
@@ -709,6 +713,7 @@ def _mark_run_failed(
             )
     except PsycopgError as recovery_err:
         exc.add_note(f"记录失败状态时出错：{type(recovery_err).__name__}")
+    return error_summary
 
 
 def _claim_extraction_run(
@@ -1027,7 +1032,11 @@ def run_profile_extraction(
             proposed_profile=proposed_profile,
         )
     except Exception as exc:
-        _mark_run_failed(settings, normalized_user_id, run_id, exc)
+        error_summary = _mark_run_failed(settings, normalized_user_id, run_id, exc)
+        if isinstance(exc, _NoReadableSourceDocumentsError):
+            raise
+        if isinstance(exc, (ValueError, TypeError)):
+            raise ProfileExtractionExecutionError(error_summary) from exc
         raise
 
     return {

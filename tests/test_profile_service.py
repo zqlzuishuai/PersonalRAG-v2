@@ -1146,13 +1146,55 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertEqual(mem["pending_source_count"], 1)
         self.assertEqual(self.store.extracted_versions, {})
 
-        # 磁盘源文件缺失时全部不可读 -> 同样标记 failed 且不污染正式画像
+        # 磁盘源文件缺失时全部不可读 -> 同样标记 failed 且不污染正式画像（仍抛出 ValueError 以返回 400）
         ver = self.store.versions[doc.version_id]
         (self.settings.raw_storage_dir / ver["storage_key"]).unlink()
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as unreadable_ctx:
             profile_service.run_profile_extraction(self.settings, self.user_a, chat_model=failing_model)
+        self.assertNotIsInstance(unreadable_ctx.exception, profile_service.ProfileExtractionExecutionError)
         runs2 = profile_service.list_profile_extractions(self.settings, self.user_a)
         self.assertEqual(runs2[0]["status"], "failed")
+        self.assertEqual(runs2[0]["error_code"], "ValueError")
+
+    def test_malformed_llm_json_and_type_error_raise_execution_error(self):
+        self._ingest_doc(
+            source_type="conversation",
+            source_key="dsh:bad-json-1",
+            title="格式异常会话",
+            content="## Turn 1\n测试模型返回非 JSON 与非文本。",
+            metadata={"provider": "dsh"},
+        )
+
+        malformed_model = FakeChatModel(
+            self.store,
+            lambda _idx, _msgs: "这不是合法 JSON 输出 Bearer sk-leak-json",
+        )
+        with self.assertRaises(profile_service.ProfileExtractionExecutionError) as json_ctx:
+            profile_service.run_profile_extraction(self.settings, self.user_a, chat_model=malformed_model)
+        self.assertNotIsInstance(json_ctx.exception, ValueError)
+        self.assertNotIn("sk-leak-json", str(json_ctx.exception))
+
+        runs = profile_service.list_profile_extractions(self.settings, self.user_a)
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["status"], "failed")
+        self.assertEqual(runs[0]["error_code"], "ValueError")
+        self.assertNotIn("sk-leak-json", runs[0]["error_summary"])
+
+        class NonTextModel:
+            model_name = "non-text-model"
+
+            def invoke(self, _messages):
+                return SimpleNamespace(content=12345)
+
+        with self.assertRaises(profile_service.ProfileExtractionExecutionError) as type_ctx:
+            profile_service.run_profile_extraction(self.settings, self.user_a, chat_model=NonTextModel())
+        self.assertNotIsInstance(type_ctx.exception, TypeError)
+
+        runs_after = profile_service.list_profile_extractions(self.settings, self.user_a)
+        self.assertEqual(len(runs_after), 2)
+        self.assertEqual(runs_after[0]["status"], "failed")
+        self.assertEqual(runs_after[0]["error_code"], "TypeError")
+        self.assertEqual(str(type_ctx.exception), runs_after[0]["error_summary"])
 
     def test_concurrent_running_extraction_raises_in_progress_and_isolates_tenants(self):
         self._ingest_doc(
