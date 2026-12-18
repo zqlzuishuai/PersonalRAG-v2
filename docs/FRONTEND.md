@@ -6,7 +6,7 @@
 
 | 流程 | 现有入口与状态 |
 | --- | --- |
-| 登录 → 资料库 | [router](../frontend/src/router/index.js) 用 `/api/auth/me` 守卫受保护页面；[App.vue](../frontend/src/App.vue) 管理工作区与登录交接。三个真实入口 `/library`、`/search`、`/trash` 和文档详情保留。 |
+| 登录 → 资料库 | [router](../frontend/src/router/index.js) 用 `/api/auth/me` 守卫受保护页面（同标签页成功结果复用 30 秒，业务 API 仍逐次鉴权）；[App.vue](../frontend/src/App.vue) 管理工作区与登录交接。三个真实入口 `/library`、`/search`、`/trash` 和文档详情保留。 |
 | 找资料 → 看版本 → 处理 | [LibraryView](../frontend/src/views/LibraryView.vue) 管理目录、筛选、上传、分页与速览；[DocumentView](../frontend/src/views/DocumentView.vue) 管理资料属性、版本、处理状态；列表按实际接口分页，不把本页数量当全库数量。 |
 | 搜索 → 核对片段 | [SearchView](../frontend/src/views/SearchView.vue) 调用 `POST /api/search`，显示标题、版本、片段和资料详情入口。进入详情后可切换历史原文；问答来源按版本 ID 定位。 |
 | 知识问答 | [ChatView](../frontend/src/views/ChatView.vue) 对应 `/chat`。每个问题独立保存；地址中仅记录会话 ID，刷新时读回最后一次提问及结果。 |
@@ -45,6 +45,8 @@ npm.cmd run build -- --configLoader native
 - 样式入口 [main.js](../frontend/src/main.js)：`rhine.css` → `rhine-motion.css` → `rhine-responsive.css` → `workspace.css`。三维资源、本地字体、许可证与上游署名见[前端说明](../frontend/README.md)和[第三方声明](../frontend/THIRD_PARTY_NOTICES.md)。早期蓝色、Ink Wash 外观已被当前工作区替代。
 - 登录逻辑以真实认证及会话守卫为准；三维仅负责呈现。`components/rhine/` 中 `Stage.ts`、着色器、`useRhineMotion`、`motionMath` 和 `loginTransition` 管理场景、逐帧几何和交接。成功时保留原登录层及同一份资料库 DOM，约 1230ms 后交接，不截图或重挂载资料库；视口中途变化完成交接，减少动态效果或无 WebGL 使用静态降级。紧凑模式保留可用的表单、原生滚动和 16px 输入。
 - [WorkOverlay](../frontend/src/components/WorkOverlay.vue) 复用 Reka 的焦点、读屏标题及遮罩机制；保存期间锁定关闭，未保存时离开要确认。使用现有打开状态与挂载方式；变更退场要先确认关闭状态真的传到 Reka，不用一层 Vue Transition 掩盖生命周期问题。路由进入动画按 `route.path` 区分，目录 query 变化不重新播放；登录交接期间不叠加页面过渡。
+- [工作区请求](../frontend/src/data/workspaceRequests.js)：同一标签页内复用身份检查、账号资料和目录结果 30 秒；仅无筛选、当前目录的首屏资料列表复用 10 秒（最多 16 份），不缓存正文。退出、账号变化和其他标签页发来的登录状态变化通知清理工作区缓存；服务端鉴权独立于缓存。外部修改可能暂时不可见，可手动刷新。
+- 逐级校验目录路径，每批最多并发读取 6 个目录层级，资料请求同时开始。根目录最多提前请求前两项的直接子目录，鼠标悬停 120ms 预取其他项；浏览器启用省流量模式时跳过预取。
 - [folderCache.js](../frontend/src/data/folderCache.js) 复用并发目录请求，缓存空和非空结果，失败可重试；手动刷新或目录写入后失效。同条件刷新保留已显示行；只变筛选条件不额外加载目录树。Skeleton 的列宽和行高应与实际表格对齐，注意全局 `[role='status']` 样式。
 - 继续用当前布局和组件交付原文与问答。Markdown 默认使用阅读视图，TXT 保持纯文本。保留未保存文字、版本冲突提示、明确的模型失败状态和键盘操作；别伪造后台处理进度、全库计数和未接通的操作。
 

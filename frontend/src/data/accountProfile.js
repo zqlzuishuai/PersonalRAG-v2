@@ -9,6 +9,7 @@ import { ref } from 'vue'
 export const accountProfile = ref(null)
 
 let pendingRequest = null
+let freshUntil = 0
 
 /**
  * 计算对外展示名称：优先显示自定义昵称，未设置时回落到登录用户名。
@@ -36,6 +37,7 @@ export function profileInitial(profile) {
  * 局部更新共享账号资料，避免修改单个字段时整页重载。
  */
 export function setAccountProfile(next) {
+  pendingRequest = null
   if (!next) {
     accountProfile.value = null
     return
@@ -47,6 +49,7 @@ export function setAccountProfile(next) {
  * 退出登录或切换账号时清空缓存资料，防止短暂展示上一个用户的昵称或头像。
  */
 export function clearAccountProfile() {
+  freshUntil = 0
   accountProfile.value = null
   pendingRequest = null
 }
@@ -55,7 +58,7 @@ export function clearAccountProfile() {
  * 从 /api/auth/account 拉取当前登录账号资料并写入共享状态。
  */
 export async function loadAccountProfile({ force = false } = {}) {
-  if (!force && accountProfile.value) {
+  if (!force && accountProfile.value && Date.now() < freshUntil) {
     return { status: 200, data: accountProfile.value }
   }
   if (pendingRequest) return pendingRequest
@@ -72,6 +75,7 @@ export async function loadAccountProfile({ force = false } = {}) {
       throw new Error(data.error || '无法加载账号信息')
     }
     if (pendingRequest !== request) return { cancelled: true }
+    freshUntil = Date.now() + 30_000
     accountProfile.value = data
     return { status: response.status, data }
   })()

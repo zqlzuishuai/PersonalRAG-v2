@@ -1,4 +1,5 @@
 <script setup>
+import { clearLibrary } from '../data/workspaceRequests.js'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -63,6 +64,7 @@ async function restore(item) {
   try {
     const resource = isFolder ? 'folders' : 'documents'
     await request('/api/' + resource + '/' + encodeURIComponent(item.id) + '/restore', { method: 'POST' })
+    clearLibrary()
     notice.value = isFolder
       ? '已恢复「' + item.name + '」及同批回收的内容。'
       : '已恢复「' + item.title + '」。'

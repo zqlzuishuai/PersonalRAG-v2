@@ -20,6 +20,15 @@ function finishMenuClose(event){
   emit(action,folder)
 }
 let requestId=0
+let hoverTimer
+function warmChildren(event) {
+  if (event.pointerType !== 'mouse' || expanded.value || loading.value || globalThis.navigator?.connection?.saveData) return
+  clearTimeout(hoverTimer)
+  hoverTimer = setTimeout(() => {
+    if (!expanded.value) props.fetchChildren(props.folder.id).catch(() => {})
+  }, 120)
+}
+function cancelWarmup() { clearTimeout(hoverTimer) }
 async function load(){
   const id=++requestId
   loading.value=true;error.value=''
@@ -30,16 +39,16 @@ async function load(){
   }catch(cause){if(id===requestId)error.value=cause.message}
   finally{if(id===requestId)loading.value=false}
 }
-function toggle(){expanded.value=!expanded.value;if(expanded.value&&children.value===null&&!loading.value)load()}
+function toggle(){cancelWarmup();expanded.value=!expanded.value;if(expanded.value&&!loading.value)load()}
 watch([()=>props.revision,()=>props.activePath.join('/')],()=>{
   if(props.activePath.includes(props.folder.id))expanded.value=true
   if(expanded.value)load()
 },{immediate:true})
-onBeforeUnmount(()=>{requestId++})
+onBeforeUnmount(()=>{cancelWarmup();requestId++})
 </script>
 <template>
   <li class="tree-node" :aria-busy="loading">
-    <div class="tree-row" :class="{'is-current':selected}">
+    <div class="tree-row" @pointerenter="warmChildren" @pointerleave="cancelWarmup" :class="{'is-current':selected}">
       <button type="button" class="tree-disclosure" :aria-label="(expanded?'收起 ':'展开 ')+folder.name" :aria-expanded="expanded" @click="toggle"><AppIcon name="chevron" :size="14"/></button>
       <RouterLink class="tree-link" :to="{path:'/library',query:{folder:path}}" :title="folder.name" :aria-current="selected?'page':undefined"><AppIcon name="folder" :size="16"/><span>{{folder.name}}</span></RouterLink>
       <DropdownMenuRoot :modal="false">

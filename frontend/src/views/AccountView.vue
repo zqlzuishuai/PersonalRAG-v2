@@ -89,16 +89,20 @@ const mcpClientSnippet = computed(() => {
  * 加载当前登录账号信息；若服务端返回 401（例如账号已被管理员禁用），立即退回登录页。
  */
 async function loadAccount() {
-  loading.value = true
+  const previousName = account.value?.display_name || ''
+  displayNameInput.value = previousName
+  loading.value = !account.value
   loadError.value = ''
   try {
-    const result = await loadAccountProfile({ force: true })
+    const result = await loadAccountProfile()
     if (result.cancelled) return
     if (result.status === 401) {
       await router.replace('/login')
       return
     }
-    displayNameInput.value = result.data?.display_name || ''
+    if (displayNameInput.value === previousName) {
+      displayNameInput.value = result.data?.display_name || ''
+    }
   } catch (reason) {
     loadError.value = reason?.message || '无法加载账号信息，请稍后重试'
   } finally {
@@ -371,7 +375,7 @@ onBeforeUnmount(() => {
   <main class="account-page">
     <h1>个人中心</h1>
     <p v-if="loadError" class="error" role="alert">{{ loadError }} <button @click="loadAccount">重试</button></p>
-    <p v-else-if="loading" class="page-description">正在加载账号信息…</p>
+    <p v-if="loading" class="page-description">正在加载账号信息…</p>
     <template v-else-if="account">
       <p v-if="account.preview" class="preview-note">本地预览 · 数据仅供演示，请勿填写真实密码。</p>
       <nav class="account-nav" aria-label="个人中心设置">

@@ -1,4 +1,5 @@
 <script setup>
+import { documentsCache } from '../data/workspaceRequests.js'
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuPortal, DropdownMenuRoot, DropdownMenuTrigger } from 'reka-ui'
@@ -164,6 +165,7 @@ async function request(url, options, readJson = true) {
     const payload = await response.json().catch(() => null)
     throw new Error(payload?.error || '服务暂时不可用，请稍后重试。')
   }
+  if (options?.method && options.method !== 'GET') documentsCache.clear()
   if (readJson && response.status !== 204) return response.json()
 }
 
@@ -328,6 +330,7 @@ async function selectOriginal(versionId) {
 }
 
 async function originalSaved(result) {
+  documentsCache.clear()
   editingOriginal.value = false
   editNotice.value = result.created_version
     ? `原文已保存为 v${result.version_no}，尚未发布。请打开「历史」并点击「处理」。`

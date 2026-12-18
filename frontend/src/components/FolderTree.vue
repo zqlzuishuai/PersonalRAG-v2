@@ -1,5 +1,6 @@
 <script setup>
 import { ref, watch, onBeforeUnmount } from 'vue'
+import { warmRootFolders } from '../data/workspaceRequests.js'
 import FolderTreeNode from './FolderTreeNode.vue'
 import AppIcon from './AppIcon.vue'
 
@@ -14,6 +15,7 @@ async function refresh(){
     const result=await props.fetchChildren(null)
     if(id!==requestId)return
     roots.value=result;loaded.value=true;revision.value++
+    warmRootFolders(result, props.path, props.fetchChildren, globalThis.navigator?.connection?.saveData)
   }catch(cause){if(id===requestId)error.value=cause.message}
   finally{if(id===requestId)loading.value=false}
 }

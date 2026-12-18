@@ -55,7 +55,9 @@ watch(
     }
     const changed = accountProfile.value && accountProfile.value.user_id !== uid
     if (changed) clearAccountProfile()
-    loadAccountProfile().catch(() => {})
+    loadAccountProfile().then(result => {
+      if (result.status === 401 && workspaceUserId.value === uid) router.replace('/login')
+    }).catch(() => {})
   },
   { immediate: true },
 )

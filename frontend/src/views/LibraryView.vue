@@ -7,7 +7,7 @@ import DshImportOverlay from '../components/DshImportOverlay.vue'
 import FolderTree from '../components/FolderTree.vue'
 import LibraryTable from '../components/LibraryTable.vue'
 import LibrarySkeleton from '../components/LibrarySkeleton.vue'
-import { createFolderCache } from '../data/folderCache.js'
+import { foldersCache, documentsCache, clearLibrary, loadFolderPath } from '../data/workspaceRequests.js'
 import { libraryEmptyState, normalizeLibraryScope } from '../data/libraryScope.js'
 import { SOURCE_TYPE_OPTIONS, normalizeSourceTypeFilter, sourceTypeLabel } from '../data/sourceType.js'
 import { NConfigProvider, NButton, NInput, NSelect, NTag, NAlert, NEmpty } from 'naive-ui'
@@ -102,8 +102,7 @@ const emptyState = computed(() => libraryEmptyState({
 }))
 const filterError = ref('')
 let loadId = 0
-const folderCache = createFolderCache(async parentId => (await request(listUrl('folders','parent_id',parentId))).folders)
-function invalidateFolders() { folderCache.clear();folderRevision.value++ }
+function invalidateFolders() { clearLibrary();folderRevision.value++ }
 function refreshDirectory() { invalidateFolders();return loadDirectory(folderPath.value) }
 
 function location(path) {
@@ -128,7 +127,7 @@ async function request(url, options) {
 }
 
 async function fetchFolders(parentId) {
-  return folderCache.load(parentId)
+  return foldersCache.load(parentId, async id => (await request(listUrl('folders', 'parent_id', id))).folders)
 }
 
 function documentUrl(parentId) {
@@ -154,6 +153,7 @@ function applyFilters() {
 }
 
 function clearFilters() {
+  documentsCache.clear()
   titleQuery.value = ''
   tagQuery.value = ''
   sourceType.value = 'all'
@@ -181,6 +181,7 @@ function openDshImport() {
 }
 
 async function onDshImported(result) {
+  documentsCache.clear()
   dshImportOpen.value = false
   dshImportResult.value = result
   const action = result.created_document
@@ -219,20 +220,12 @@ async function loadDirectory(path) {
     breadcrumbs.value=[];folders.value=[];documents.value=[]
   }
   try {
-    const trail = []
-    let parentId = null
-    for (const folderId of path) {
-      const siblings = await fetchFolders(parentId)
-      if (id !== loadId) return
-      const folder = siblings.find((item) => item.id === folderId)
-      if (!folder) throw new Error('找不到这个目录。请返回资料库首页。')
-      trail.push(folder)
-      parentId = folder.id
-    }
-    const [children, result] = await Promise.all([
-      fetchFolders(parentId),
-      request(documentUrl(parentId)),
-    ])
+    const url = documentUrl(path.at(-1) ?? null)
+    const { q, tags, sourceType } = filters.value
+    const cacheable = !q && !tags.length && sourceType === 'all' && offset.value === 0 && scope.value === 'folder'
+    const { trail, children, result } = await loadFolderPath(path, fetchFolders, () =>
+      cacheable ? documentsCache.load(url, request) : request(url),
+    )
     if (id !== loadId) return
     breadcrumbs.value = trail
     folders.value = children
@@ -410,6 +403,7 @@ async function uploadDocument(event) {
   uploading.value = true
   try {
     await request('/api/documents', { method: 'POST', body: data })
+    documentsCache.clear()
     if (folderPath.value === path) {
       form.reset()
       uploadDirty.value=false;uploadOpen.value=false
