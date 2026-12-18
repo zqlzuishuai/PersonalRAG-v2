@@ -266,3 +266,12 @@ test('DshImportOverlay parses .zstd, toggles preview options, and confirms uploa
     globalThis.fetch = previousFetch
   }
 })
+
+
+test('LibraryView wires DshImportOverlay entry button and import callback', async () => {
+  const src = await readFile(new URL('../src/views/LibraryView.vue', import.meta.url), 'utf8')
+  assert.match(src, /import DshImportOverlay from '\.\.\/components\/DshImportOverlay\.vue'/)
+  assert.match(src, /导入 DSH 会话/)
+  assert.match(src, /<DshImportOverlay/)
+  assert.match(src, /@imported="onDshImported"/)
+})

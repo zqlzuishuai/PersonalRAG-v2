@@ -3,6 +3,7 @@ import { computed, ref, watch, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import WorkOverlay from '../components/WorkOverlay.vue'
+import DshImportOverlay from '../components/DshImportOverlay.vue'
 import FolderTree from '../components/FolderTree.vue'
 import LibraryTable from '../components/LibraryTable.vue'
 import LibrarySkeleton from '../components/LibrarySkeleton.vue'
@@ -42,6 +43,9 @@ const refreshingContent = computed(() => loading.value&&hasContent.value&&reques
 const folderRevision = ref(0)
 const editor = ref(null)
 const uploadOpen=ref(false),uploadDirty=ref(false)
+const dshImportOpen = ref(false)
+const dshImportResult = ref(null)
+const currentFolderLabel = computed(() => breadcrumbs.value.at(-1)?.name ?? '资料库根目录')
 const peek=ref(null),peekVersions=ref([]),peekLoading=ref(false),peekError=ref('')
 let peekRequest=0
 async function quickView(item){
@@ -171,6 +175,29 @@ function openUpload() {
   uploadOpen.value = true
 }
 
+function openDshImport() {
+  dshImportResult.value = null
+  dshImportOpen.value = true
+}
+
+async function onDshImported(result) {
+  dshImportOpen.value = false
+  dshImportResult.value = result
+  const action = result.created_document
+    ? '已导入 DSH 会话'
+    : result.created_version
+      ? `已更新 DSH 会话（v${result.version_no}）`
+      : `DSH 会话内容无变化，已复用 v${result.version_no}`
+  const processDetail = result.process_error
+    ? `；${result.process_error}`
+    : result.processed
+      ? (typeof result.chunk_count === 'number' ? `，已切块索引 ${result.chunk_count} 个片段。` : '，已可检索。')
+      : '，尚未切块处理，可在详情页手动点击「处理」。'
+  uploadNotice.value = `${action}「${result.title || ''}」${processDetail}`
+  offset.value = 0
+  await loadDirectory(folderPath.value)
+}
+
 function changePage(step) {
   const next = offset.value + step * PAGE_SIZE
   if (next < 0 || (step > 0 && !hasNextPage.value)) return
@@ -230,6 +257,8 @@ watch([folderPath, scope], ([path], previous) => {
     editor.value = null
     uploadOpen.value = false
     uploadDirty.value = false
+    dshImportOpen.value = false
+    dshImportResult.value = null
     peek.value = null
     uploadError.value = ''
     uploadNotice.value = ''
@@ -400,10 +429,13 @@ async function uploadDocument(event) {
     <header class="library-header">
     <Teleport defer to="#workspace-breadcrumbs"><nav aria-label="当前位置" class="breadcrumbs"><RouterLink :to="location([])">资料库根目录</RouterLink><template v-for="(folder,index) in breadcrumbs" :key="folder.id"><AppIcon name="chevron" :size="12"/><RouterLink v-if="index<breadcrumbs.length-1" :to="location(folderPath.slice(0,index+1))">{{folder.name}}</RouterLink><span v-else aria-current="page">{{folder.name}}</span></template></nav></Teleport>
     <div class="directory-heading"><div><h1>{{breadcrumbs.at(-1)?.name ?? '我的资料'}}</h1><p class="page-description">按目录整理资料，查看原文与版本。</p></div></div>
-    <Teleport defer to="#workspace-actions"><div class="heading-actions library-naive naive-actions"><NButton :disabled="loading||!!loadError" @click="editFolder()"><template #icon><AppIcon name="plus" :size="16"/></template>新建文件夹</NButton><NButton type="primary" :disabled="loading||!!loadError" @click="openUpload"><template #icon><AppIcon name="upload" :size="16"/></template>上传资料</NButton></div></Teleport>
+    <Teleport defer to="#workspace-actions"><div class="heading-actions library-naive naive-actions"><NButton :disabled="loading||!!loadError" @click="editFolder()"><template #icon><AppIcon name="plus" :size="16"/></template>新建文件夹</NButton><NButton :disabled="loading||!!loadError" @click="openDshImport"><template #icon><AppIcon name="spark" :size="16"/></template>导入 DSH 会话</NButton><NButton type="primary" :disabled="loading||!!loadError" @click="openUpload"><template #icon><AppIcon name="upload" :size="16"/></template>上传资料</NButton></div></Teleport>
     </header>
     <div class="desk-overview" aria-label="当前列表概览"><span><strong>{{hasContent?documents.length:'—'}}</strong> 本页资料</span><span><strong>{{hasContent?folders.length:'—'}}</strong> 子文件夹</span><span><strong>{{hasContent?pageTags.length:'—'}}</strong> 本页标签</span></div>
-    <NAlert v-if="moveNotice||recycleNotice||uploadNotice" class="desk-notice" type="success" :show-icon="false">{{moveNotice||recycleNotice||uploadNotice}}</NAlert>
+    <NAlert v-if="moveNotice||recycleNotice||uploadNotice" class="desk-notice" :type="dshImportResult?.process_error ? 'warning' : 'success'" :show-icon="false">
+      <span>{{moveNotice||recycleNotice||uploadNotice}}</span>
+      <RouterLink v-if="dshImportResult?.document_id" class="dsh-notice-link" :to="{name:'document',params:{documentId:dshImportResult.document_id},query:route.query}">查看资料详情 →</RouterLink>
+    </NAlert>
     <details v-show="foldersInline" ref="folderPicker" class="desk-folder-picker">
       <summary><AppIcon name="folder" :size="18"/><span>浏览文件夹</span><AppIcon name="chevron" :size="16"/></summary>
       <div id="library-compact-folders"></div>
@@ -447,6 +479,7 @@ async function uploadDocument(event) {
     </section>
     <WorkOverlay v-if="editor" kind="modal" :title="editor.folder?'重命名文件夹':'新建文件夹'" :busy="saving" :dirty="name!==(editor.folder?.name??'')" @close="editor=null"><form id="folder-form" @submit.prevent="saveFolder"><div class="field"><label for="folder-name">文件夹名称</label><input id="folder-name" v-model="name" maxlength="200" required :disabled="saving"/></div><p v-if="saveError" class="error" role="alert">{{saveError}}</p></form><template #footer="{close}"><button type="button" :disabled="saving" @click="close">取消</button><button type="submit" form="folder-form" class="primary" :disabled="saving">{{saving?'正在保存…':'保存文件夹'}}</button></template></WorkOverlay>
     <WorkOverlay v-if="uploadOpen" title="上传新资料" description="上传到当前目录，同名文件会创建独立资料。" :busy="uploading" :dirty="uploadDirty" @close="uploadOpen=false;uploadDirty=false"><form id="upload-form" @submit.prevent="uploadDocument"><div class="upload-drop"><AppIcon name="upload"/><label for="upload-file">选择原文文件</label><input id="upload-file" name="file" type="file" accept=".txt,.md" required :disabled="uploading" @change="uploadDirty=!!$event.target.files?.length"/><small>UTF-8 TXT / Markdown · 最大 10 MiB</small></div><p>上传后，在版本详情中手动处理即可检索正文。</p><p v-if="uploadError" class="error" role="alert">{{uploadError}}</p></form><template #footer="{close}"><button type="button" :disabled="uploading" @click="close">取消</button><button type="submit" form="upload-form" class="primary" :disabled="uploading">{{uploading?'正在上传…':'上传文件'}}</button></template></WorkOverlay>
+    <DshImportOverlay v-if="dshImportOpen" :folder-id="currentFolder" :folder-label="currentFolderLabel" @close="dshImportOpen=false" @imported="onDshImported" />
     <WorkOverlay v-if="moving" title="移动文件夹" :description="moving.folder.name" :busy="moving.saving" :dirty="moving.trail.length>0" @close="moving=null"><form id="folder-move" @submit.prevent="submitFolderMove"><p>目标：{{['资料库',...moving.trail.map(folder=>folder.name)].join(' / ')}}</p><button v-if="moving.trail.length" type="button" :disabled="moving.loading||moving.saving" @click="browseMoveTargets(moving.trail.slice(0,-1))">上一级</button><p v-if="moving.loading" role="status">正在读取文件夹…</p><ul v-else><li v-for="folder in moving.children" :key="folder.id"><button type="button" @click="browseMoveTargets([...moving.trail,folder])">{{folder.name}}<AppIcon name="chevron" :size="16"/></button></li></ul><p v-if="!moving.loading&&!moving.children.length" class="empty">此目录没有可选的子文件夹。</p><p v-if="moving.error" class="error" role="alert">{{moving.error}}</p></form><template #footer="{close}"><button type="button" :disabled="moving.saving" @click="close">取消</button><button type="submit" form="folder-move" class="primary" :disabled="moving.loading||moving.saving">{{moving.saving?'正在移动…':'移到此处'}}</button></template></WorkOverlay>
     <WorkOverlay v-if="recycleTarget" kind="modal" title="将文件夹移入回收站？" :busy="recycling" @close="recycleTarget=null"><p>「{{recycleTarget.name}}」及其子目录和资料将一起移入回收站。之后可以恢复同批回收的内容。</p><p v-if="recycleError" class="error" role="alert">{{recycleError}}</p><template #footer="{close}"><button type="button" :disabled="recycling" @click="close">取消</button><button type="button" class="danger" :disabled="recycling" @click="recycleFolder">{{recycling?'正在回收…':'移入回收站'}}</button></template></WorkOverlay>
     <WorkOverlay v-if="peek" title="资料速览" @close="peek=null"><div class="preview-title"><AppIcon name="file"/><h3>{{peek.title}}</h3></div><dl class="description-grid"><div><dt>来源类型</dt><dd>{{sourceTypeLabel(peek.source_type)}}</dd></div><div><dt>标签</dt><dd><span v-for="tag in peek.tags" :key="tag" class="tag">{{tag}}</span><span v-if="!peek.tags?.length">未添加标签</span></dd></div><div><dt>更新时间</dt><dd>{{new Date(peek.updated_at).toLocaleString('zh-CN')}}</dd></div></dl><div class="preview-section"><h3>最近版本</h3><p v-if="peekLoading" role="status">正在读取版本…</p><div v-else-if="peekError"><p class="error" role="alert">{{peekError}}</p><button type="button" @click="quickView(peek)">重新读取</button></div><ul v-else><li v-for="version in peekVersions" :key="version.id" class="version-mini"><span>v{{version.version_no}} <span v-if="version.id===peek.latest_version_id" class="badge">最新上传</span></span><small>{{version.byte_size.toLocaleString('zh-CN')}} 字节</small></li><li v-if="!peekVersions.length" class="empty">尚无原文版本。</li></ul></div><template #footer="{close}"><button type="button" @click="close">关闭</button><RouterLink class="button-link primary" :to="{name:'document',params:{documentId:peek.id},query:route.query}">打开完整详情 <AppIcon name="external" :size="15"/></RouterLink></template></WorkOverlay>
@@ -455,6 +488,12 @@ async function uploadDocument(event) {
 <style>
 .library-naive .desk-filter-row {
   grid-template-columns: minmax(140px, 1fr) 168px 132px auto auto;
+}
+.dsh-notice-link {
+  margin-left: 10px;
+  font-weight: 600;
+  color: var(--work-brand);
+  text-decoration: underline;
 }
 @media (max-width: 760px) {
   .library-naive .desk-filter-row {
