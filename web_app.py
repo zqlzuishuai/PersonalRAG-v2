@@ -61,6 +61,12 @@ from documents import (
     upload_bytes,
     upsert_source_document,
 )
+from dsh_parser import (
+    MAX_COMPRESSED_BYTES,
+    DshParseError,
+    DshPayloadTooLargeError,
+    parse_dsh_zstd,
+)
 from folder import (
     FolderMoveConflictError,
     FolderRestoreConflictError,
@@ -329,6 +335,8 @@ def create_app():
             Route("/api/ingest/documents", ingest_upsert_document_endpoint, max_body_size=MAX_FILE_SIZE + 1024 * 1024, methods=["PUT"]),
             Route("/api/ingest/documents/status", ingest_documents_status_endpoint, max_body_size=64 * 1024, methods=["POST"]),
             Route("/api/ingest/versions/{version_id}/process", ingest_process_version_endpoint, max_body_size=1024, methods=["POST"]),
+            Route("/api/dsh/parse", parse_dsh_endpoint, max_body_size=MAX_COMPRESSED_BYTES + 1024 * 1024, methods=["POST"]),
+            Route("/api/dsh/confirm", confirm_dsh_endpoint, max_body_size=MAX_FILE_SIZE + 1024 * 1024, methods=["POST"]),
             Route("/api/profile/config", get_profile_config_endpoint, methods=["GET"]),
             Route("/api/profile/config", save_profile_config_endpoint, max_body_size=64 * 1024, methods=["PUT"]),
             Route("/api/profile/memory", get_profile_memory_endpoint, methods=["GET"]),
@@ -2318,6 +2326,201 @@ async def discard_profile_extraction_endpoint(request: Request):
         )
     return _profile_json_response(result)
 
+
+async def parse_dsh_endpoint(request: Request):
+    """Web 端上传并流式受限解压清洗 DSH .zstd 会话文件（无状态预览接口）。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    _, auth_error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if auth_error is not None:
+        return auth_error
+
+    try:
+        async with request.form(max_part_size=MAX_COMPRESSED_BYTES + 1024 * 1024) as form:
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile):
+                return JSONResponse(
+                    {"error": "请上传 .zstd 或 .zst 会话文件"},
+                    status_code=400,
+                    headers=NO_STORE_HEADERS,
+                )
+            filename = (upload.filename or "").strip()
+            raw_bytes = await upload.read(MAX_COMPRESSED_BYTES + 1)
+    except Exception:
+        return JSONResponse(
+            {"error": "无法读取上传的表单文件，请确认文件大小不超过 20 MiB"},
+            status_code=400,
+            headers=NO_STORE_HEADERS,
+        )
+
+    if len(raw_bytes) > MAX_COMPRESSED_BYTES:
+        return JSONResponse(
+            {"error": f"压缩文件超过上限（最大 {MAX_COMPRESSED_BYTES // (1024 * 1024)} MiB）"},
+            status_code=413,
+            headers=NO_STORE_HEADERS,
+        )
+
+    try:
+        parsed = await run_in_threadpool(
+            parse_dsh_zstd,
+            raw_bytes,
+            filename=filename,
+        )
+    except DshPayloadTooLargeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=413, headers=NO_STORE_HEADERS)
+    except DshParseError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS)
+    except Exception:
+        logger.exception("解析 DSH 会话文件失败，filename=%s", filename)
+        return JSONResponse(
+            {"error": "解析会话文件失败，请确认文件格式正确"},
+            status_code=500,
+            headers=NO_STORE_HEADERS,
+        )
+
+    return JSONResponse(parsed.to_dict(), status_code=200, headers=NO_STORE_HEADERS)
+
+
+async def confirm_dsh_endpoint(request: Request):
+    """Web 端确认并幂等落盘清洗后的 DSH 会话，支持可选自动切块索引。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    profile, auth_error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if auth_error is not None:
+        return auth_error
+    user_id = profile["id"]
+
+    body, body_error = await _read_ingest_json_object(request)
+    if body_error is not None:
+        return body_error
+
+    auto_process = body.get("auto_process", True)
+    if not isinstance(auto_process, bool):
+        return JSONResponse(
+            {"error": "auto_process 必须是布尔值"},
+            status_code=400,
+            headers=NO_STORE_HEADERS,
+        )
+
+    raw_metadata = body.get("metadata")
+    if raw_metadata is None:
+        metadata: dict = {"provider": "dsh"}
+    elif isinstance(raw_metadata, dict):
+        metadata = {**raw_metadata, "provider": "dsh"}
+    else:
+        return JSONResponse(
+            {"error": "metadata 必须是 JSON 对象"},
+            status_code=400,
+            headers=NO_STORE_HEADERS,
+        )
+
+    raw_tags = body.get("tags")
+    tags = ["dsh"] if raw_tags is None else raw_tags
+
+    try:
+        folder_id = _parse_optional_uuid_field(body.get("folder_id"), "folder_id")
+        source_modified_at = _parse_source_modified_at(body.get("source_modified_at"))
+    except (ValueError, TypeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS)
+
+    try:
+        result = await run_in_threadpool(
+            upsert_source_document,
+            request.app.state.settings,
+            user_id,
+            source_type="conversation",
+            source_key=body.get("source_key"),
+            title=body.get("title"),
+            content=body.get("content"),
+            media_type="text/markdown",
+            folder_id=folder_id,
+            tags=tags,
+            metadata=metadata,
+            source_modified_at=source_modified_at,
+        )
+    except SourceDocumentDeletedError as exc:
+        return JSONResponse(
+            {
+                "error": str(exc),
+                "code": "document_deleted",
+                "document_id": str(exc.document_id),
+            },
+            status_code=409,
+            headers=NO_STORE_HEADERS,
+        )
+    except FolderNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404, headers=NO_STORE_HEADERS)
+    except DocumentContentUnavailableError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=503, headers=NO_STORE_HEADERS)
+    except (ValueError, TypeError) as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS)
+    except PsycopgError:
+        return JSONResponse(
+            {"error": "会话保存服务暂不可用，请稍后重试"},
+            status_code=503,
+            headers=NO_STORE_HEADERS,
+        )
+    except OSError:
+        logger.exception("DSH 会话落盘失败，user_id=%s", user_id)
+        return JSONResponse(
+            {"error": "文档存储服务暂不可用，请稍后重试"},
+            status_code=503,
+            headers=NO_STORE_HEADERS,
+        )
+    except Exception:
+        logger.exception("DSH 会话确认上传失败，user_id=%s", user_id)
+        return JSONResponse(
+            {"error": "保存会话失败，请稍后重试"},
+            status_code=500,
+            headers=NO_STORE_HEADERS,
+        )
+
+    processed = bool(result.is_published)
+    is_published = bool(result.is_published)
+    chunk_count: int | None = None
+    process_error: str | None = None
+
+    if auto_process and not result.is_published:
+        try:
+            run_status = await run_in_threadpool(
+                process_version,
+                request.app.state.settings,
+                user_id,
+                result.version_id,
+            )
+            if isinstance(run_status, dict) and run_status.get("status") == "succeeded":
+                processed = True
+                is_published = bool(run_status.get("is_published", True))
+                chunk_count = run_status.get("chunk_count")
+            else:
+                processed = False
+                detail = run_status.get("error_summary") if isinstance(run_status, dict) else None
+                process_error = detail or "文档已保存，但自动处理未完成，请前往详情页重试"
+        except Exception:
+            logger.exception("DSH 会话自动切块处理失败，version_id=%s", result.version_id)
+            processed = False
+            process_error = "文档已保存，但自动处理入库失败，请前往详情页手动重试"
+
+    return JSONResponse(
+        {
+            "document_id": str(result.document_id),
+            "version_id": str(result.version_id),
+            "version_no": result.version_no,
+            "raw_sha256": result.raw_sha256,
+            "source_type": result.source_type,
+            "source_key": result.source_key,
+            "created_document": result.created_document,
+            "created_version": result.created_version,
+            "is_published": is_published,
+            "processed": processed,
+            "chunk_count": chunk_count,
+            "process_error": process_error,
+        },
+        status_code=201 if result.created_document else 200,
+        headers=NO_STORE_HEADERS,
+    )
 
 
 if __name__ == "__main__":
