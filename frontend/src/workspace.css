@@ -916,3 +916,140 @@
   .workspace .workspace-rail .main-nav { gap: 4px; }
   .workspace .workspace-rail .main-nav a { flex-direction: column; gap: 3px; padding: 6px 0; }
 }
+
+
+/* DSH (.zstd) 会话导入预览抽屉 */
+.dsh-import-step { display: flex; flex-direction: column; gap: 14px; }
+.dsh-import-status { color: var(--work-brand); font-size: 13px; margin: 0; }
+.dsh-import-preview { display: flex; flex-direction: column; gap: 16px; }
+.dsh-import-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--work-line);
+  background: var(--work-subtle);
+}
+.dsh-import-stats { display: flex; flex-wrap: wrap; gap: 8px; }
+.dsh-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--work-surface);
+  border: 1px solid var(--work-line);
+  color: var(--work-ink);
+  font-size: 12px;
+}
+.dsh-stat-pill.is-warn {
+  background: var(--work-danger-soft);
+  border-color: #f0cecb;
+  color: var(--work-danger);
+}
+.dsh-import-fields { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; }
+.dsh-import-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--work-line);
+  background: var(--work-surface);
+}
+.dsh-option-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.dsh-option-item.is-disabled { color: var(--work-muted); cursor: not-allowed; }
+.dsh-preview-tabs {
+  display: flex;
+  gap: 8px;
+  border-bottom: 1px solid var(--work-line);
+  padding-bottom: 8px;
+}
+.dsh-preview-tabs button {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--work-line);
+  background: var(--work-surface);
+  color: var(--work-muted);
+  font-size: 13px;
+}
+.dsh-preview-tabs button.active {
+  background: var(--work-brand-soft);
+  border-color: var(--work-brand);
+  color: var(--work-brand);
+  font-weight: 600;
+}
+.dsh-turns-list { display: flex; flex-direction: column; gap: 12px; }
+.dsh-turn-card {
+  border: 1px solid var(--work-line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--work-surface);
+}
+.dsh-turn-header {
+  padding: 6px 12px;
+  background: var(--work-subtle);
+  border-bottom: 1px solid var(--work-line);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--work-muted);
+}
+.dsh-msg { padding: 12px 14px; border-top: 1px solid var(--work-line); }
+.dsh-msg:first-of-type { border-top: 0; }
+.dsh-msg.is-user { background: #f8fbf9; }
+.dsh-msg-role {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--work-brand);
+  margin-bottom: 6px;
+}
+.dsh-msg.is-tool .dsh-msg-role { color: var(--work-muted); }
+.dsh-tool-status {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  background: var(--work-success-soft);
+  color: var(--work-success);
+}
+.dsh-tool-status.is-error { background: var(--work-danger-soft); color: var(--work-danger); }
+.dsh-msg-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+.dsh-reasoning-box {
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--work-subtle);
+  border-left: 3px solid var(--work-line);
+  font-size: 12px;
+}
+.dsh-reasoning-box pre,
+.dsh-tool-output,
+.dsh-markdown-preview {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--work-line);
+  background: var(--work-subtle);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 360px;
+  overflow: auto;
+}
+.dsh-tool-calls { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: var(--work-muted); }
+.dsh-tool-summary { margin: 0; font-size: 12px; color: var(--work-muted); overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  .dsh-import-fields { grid-template-columns: 1fr; }
+}
