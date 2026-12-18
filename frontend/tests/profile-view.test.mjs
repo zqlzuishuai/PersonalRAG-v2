@@ -492,6 +492,9 @@ test('ProfileView runs incremental extraction, displays diff & source links, and
     await flush()
 
     assert.ok(requests.some((r) => r.url === '/api/profile/extractions' && r.method === 'POST'))
+    assert.equal(find(root, (n) => n.props.id === 'run-extraction-btn').props.disabled, true)
+    await find(root, (n) => n.props.id === 'run-extraction-btn').props.onClick()
+    assert.equal(requests.filter((r) => r.url === '/api/profile/extractions' && r.method === 'POST').length, 1)
     assert.match(text(root), /关于 FastAPI 架构的讨论/)
     assert.match(text(root), /FastAPI/)
 
@@ -958,4 +961,33 @@ test('router and App navigation wire /profile behind requireSession', async () =
   assert.match(appSrc, /label:\s*['"]用户画像['"]/)
   assert.match(appSrc, /code:\s*['"]PROFILE['"]/)
   assert.match(appSrc, /icon:\s*['"]spark['"]/)
+})
+
+test('disabled profile extraction blocks UI and handler, not memory access', async () => {
+  const ProfileView = await loadProfileView({ useRouter: () => ({ replace: async () => {} }) })
+  const previous = globalThis.fetch
+  let writes = 0
+  globalThis.fetch = async (url, options = {}) => {
+    if (options.method === 'POST') writes++
+    const data = url.endsWith('/config') ? { ...makeDefaultConfig(), enabled: false }
+      : url.endsWith('/memory') ? makeMemory() : { runs: [] }
+    return { ok: true, status: 200, json: async () => data }
+  }
+  const root = node('root')
+  const app = renderer.createApp(ProfileView)
+  app.component('RouterLink', RouterLinkStub)
+  try {
+    app.mount(root)
+    await flush()
+    assert.ok(find(root, (n) => n.props.id === 'save-memory-btn'))
+    await find(root, (n) => n.props.id === 'tab-extract').props.onClick()
+    await flush()
+    const button = find(root, (n) => n.props.id === 'run-extraction-btn')
+    assert.equal(button.props.disabled, true)
+    await button.props.onClick()
+    assert.equal(writes, 0)
+  } finally {
+    app.unmount()
+    globalThis.fetch = previous
+  }
 })

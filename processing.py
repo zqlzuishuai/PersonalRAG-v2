@@ -18,6 +18,15 @@ class ProcessingRunNotClaimedError(ValueError):
 class VersionNotFoundError(ValueError):
     """文档版本不存在或不属于用户"""
 
+def _expire_processing_runs(conn, user_id: UUID) -> None:
+    conn.execute("""
+        UPDATE rag.processing_runs
+        SET status='failed', finished_at=clock_timestamp(), lease_expires_at=NULL,
+            error_code='timeout', error_summary='处理租约已过期，请手动重试'
+        WHERE user_id=%s AND status='running' AND lease_expires_at <= clock_timestamp()
+    """, (user_id,))
+
+
 def create_processing_run(
         settings:Settings,
         user_id:UUID,
@@ -26,6 +35,7 @@ def create_processing_run(
 ) -> UUID:
     """创建一个处理运行；若已存在相同配置的运行，则返回其 ID"""
     with user_transaction(settings,user_id) as conn:
+        _expire_processing_runs(conn, user_id)
         version = conn.execute(
             "select v.document_id " \
             "from rag.document_versions as v " \
@@ -44,7 +54,7 @@ def create_processing_run(
             "insert into rag.processing_runs " \
             "(user_id, document_id, version_id, config) " \
             "values (%s, %s, %s, %s) " \
-            "on conflict (version_id,config_hash) do nothing " \
+            "on conflict (version_id,config_hash) where status not in ('failed','cancelled') do nothing " \
             "returning id",
             (user_id, document_id, version_id, Jsonb(config)),
         ).fetchone()
@@ -55,6 +65,7 @@ def create_processing_run(
                 SELECT id
                 FROM rag.processing_runs
                 WHERE version_id = %s 
+                    AND status NOT IN ('failed','cancelled')
                     AND config_hash = rag.json_sha256(%s::jsonb)
                     AND user_id = %s
                 """,
@@ -141,7 +152,7 @@ def execute_processing_run(settings: Settings, user_id: UUID, run_id: UUID) -> b
             owned_run = conn.execute(
                 "SELECT id FROM rag.processing_runs "
                 "WHERE id = %s AND worker_id = %s AND status = 'running' "
-                "AND lease_expires_at > now() FOR UPDATE",
+                "AND lease_expires_at > clock_timestamp() FOR UPDATE",
                 (run_id, worker_id),
             ).fetchone()
             if owned_run is None:
@@ -159,16 +170,19 @@ def execute_processing_run(settings: Settings, user_id: UUID, run_id: UUID) -> b
                     (user_id, document_id, version_id, run_id, ordinal,
                      content, json.dumps(vector, allow_nan=False), Jsonb(locator)),
                 )
-            conn.execute(
+            completed = conn.execute(
                 """
                 UPDATE rag.processing_runs
                 SET status = 'succeeded', chunk_count = %s,
                     parsed_storage_key = %s, parsed_sha256 = %s,
                     finished_at = now(), lease_expires_at = NULL
-                WHERE id = %s
+                WHERE id = %s AND status = 'running' AND lease_expires_at > clock_timestamp()
+                RETURNING id
                 """,
                 (len(texts), key, compute_file_hash(parsed_bytes), run_id),
             )
+            if completed.fetchone() is None:
+                raise ProcessingRunNotClaimedError("任务已过期，拒绝发布")
             if document[0] == version_id:
                 conn.execute(
                     "UPDATE rag.documents SET active_run_id = %s WHERE id = %s",
@@ -201,6 +215,7 @@ def get_processing_run(
 )->dict:
     """获取一个处理运行的详细信息"""
     with user_transaction(settings, user_id) as conn,conn.cursor(row_factory=dict_row) as cur:
+        _expire_processing_runs(conn, user_id)
         row=cur.execute(
             """
             SELECT r.id,
@@ -253,6 +268,7 @@ def list_version_processing_runs(
         raise ValueError("offset必须大于等于0")
 
     with user_transaction(settings, user_id) as conn,conn.cursor(row_factory=dict_row) as cur:
+        _expire_processing_runs(conn, user_id)
         row=cur.execute(
             """
             SELECT 1

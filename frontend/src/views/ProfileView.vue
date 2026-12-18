@@ -393,7 +393,7 @@ async function saveMemory() {
 }
 
 async function runExtraction() {
-  if (extractBusy.value || reviewBusy.value) return
+  if (!savedConfig.value?.enabled || pendingReviewRun.value || extractBusy.value || reviewBusy.value) return
   extractBusy.value = true
   extractError.value = ''
   extractNotice.value = ''
@@ -670,7 +670,18 @@ async function saveConfig() {
 
     applyConfigPayload(res.data)
     syncDraftsAfterConfigSave(savedConfig.value.dimensions)
-    configNotice.value = '提取规则配置已保存'
+    // 保存配置不应覆盖未保存的正式画像编辑。
+    const memory = await requestJson('/api/profile/memory').catch(() => null)
+    if (memory?.ok) {
+      pendingSourceCount.value = Number(memory.data.pending_source_count || 0)
+      if (!memory.data.pending_review_run) {
+        pendingReviewRun.value = null
+        reviewDraftData.value = {}
+        reviewRejectedItems.value = {}
+      }
+    }
+    await loadExtractions().catch(() => {})
+    configNotice.value = memory?.ok ? '提取规则配置已保存' : '规则已保存，草稿状态刷新失败，请手动刷新'
   } catch (reason) {
     configError.value = reason?.message || '保存提取规则失败，请稍后重试'
   } finally {
@@ -767,7 +778,7 @@ onMounted(loadAll)
 
         <div class="section-body">
           <div v-if="pendingReviewRun" class="warning-banner">
-            <span>当前有一份待审校的画像更新草稿，确认后可将其合并到正式画像。</span>
+            <span>当前有一份待审校草稿。保存正式画像或更改提取规则后，该草稿将失效。</span>
             <button type="button" @click="activeTab = 'extract'">前往审校</button>
           </div>
 
@@ -908,7 +919,7 @@ onMounted(loadAll)
               <h2>增量画像提取</h2>
               <small class="meta-line">
                 待提取资料：<strong>{{ pendingSourceCount }}</strong> 份
-                <template v-if="!savedConfig?.enabled"> · 当前规则已停用（仍可手动触发提取）</template>
+                <template v-if="!savedConfig?.enabled"> · 当前规则已停用，请先启用并保存提取规则</template>
               </small>
             </div>
             <div class="actions">
@@ -930,7 +941,7 @@ onMounted(loadAll)
                 id="run-extraction-btn"
                 type="button"
                 class="primary"
-                :disabled="extractBusy || reviewBusy"
+                :disabled="!savedConfig?.enabled || pendingReviewRun != null || extractBusy || reviewBusy"
                 @click="runExtraction"
               >
                 <AppIcon name="spark" :size="15" />
@@ -1123,12 +1134,12 @@ onMounted(loadAll)
             <ul v-else class="history-list">
               <li v-for="run in extractionRuns" :key="run.id" class="history-item">
                 <div class="history-head">
-                  <span class="badge" :class="runStatusClass(run.status)">{{ runStatusLabel(run.status) }}</span>
+                  <span class="badge" :class="runStatusClass(run.status)">{{ run.error_code === 'stale_draft' ? '已失效' : runStatusLabel(run.status) }}</span>
                   <span class="history-time">{{ formatProfileTimestamp(run.created_at) }}</span>
                   <small>扫描 {{ (run.source_version_ids || []).length }} 份资料</small>
                   <small v-if="run.model_config?.model">模型：{{ run.model_config.model }}</small>
                 </div>
-                <p v-if="run.status === 'failed' && run.error_summary" class="error history-error" role="alert">
+                <p v-if="run.error_summary" class="error history-error" role="alert">
                   {{ run.error_summary }}
                 </p>
               </li>

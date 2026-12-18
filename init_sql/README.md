@@ -15,6 +15,8 @@
 | `07_mcp_access_identities.sql` | 创建邀请制 MCP 所需的 Cloudflare 身份映射表，并授予认证角色查询权限 |
 | `08_mcp_write_self_toggle.sql` | 允许应用角色更新本人 MCP 写权限，依赖 06 |
 | `09_user_profile.sql` | 昵称和头像相对路径字段及相应权限 |
+| `10_user_profile_extraction.sql` | 画像配置、正式画像、提取历史与去重 |
+| `11_consistency.sql` | 发布证据、失败重试与单草稿约束，依赖 10 |
 | `PLAN.md` | 本次交付范围与验证步骤 |
 | `validation.json` | 本机独立临时数据库的验证结果；不代表云端已安装或压测通过 |
 
@@ -45,7 +47,7 @@ sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 
 - `00` 不修改旧数据库的表、角色或密码；新角色名称均为 `personalrag_v2_*`。
 - 创建完结构后还没有业务用户和原文数据，这是预期结果。
 
-当前 Web 工作区需核对 04、05、06、08、09。当前 MCP 服务使用个人 Bearer，07 是 Cloudflare 身份映射方案，不是个人令牌的前置条件。下面列出增量脚本，在确认目标库并备份后仅执行尚未应用的项：
+当前 Web 工作区需核对 04、05、06、08、09、10、11。当前 MCP 服务使用个人 Bearer，07 是 Cloudflare 身份映射方案，不是个人令牌的前置条件。下面列出增量脚本，在确认目标库并备份后仅执行尚未应用的项：
 
 ```bash
 sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 04_folder_trash.sql
@@ -54,6 +56,18 @@ sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 
 sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 07_mcp_access_identities.sql
 sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 08_mcp_write_self_toggle.sql
 sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 09_user_profile.sql
+sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 10_user_profile_extraction.sql
+sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 11_consistency.sql
+```
+
+**11 的升级边界**：确认库名、备份并暂停 Web/MCP 及其他写入，使用能切换 owner 且绕过 RLS 的管理员执行。旧版处理中/待审校画像因无基准版本会失效，内容保留；旧成功任务仅回填当前活动发布记录。失败记录不再占用版本与配置的唯一键。新旧应用不能混跑，旧代码的 ON CONFLICT 不兼容新索引。脚本失败时事务回滚；提交后回退需要在恢复写入前恢复配套数据库备份及旧代码，不能只切换应用版本。
+
+迁移后以管理员查看未能证明发布的成功运行数量（含本来就没发布的任务，不等于丢失的历史引用数）：
+
+```sql
+SELECT count(*) FROM rag.processing_runs r
+LEFT JOIN rag.published_runs p ON p.run_id=r.id
+WHERE r.status='succeeded' AND p.run_id IS NULL;
 ```
 
 迁移后由库管理员执行 `psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f verify_account.sql`。这项只读检查核对账号字段权限、默认只读与 RLS 开关，不能替代两个用户的操作验证。不要重复执行一次性脚本 06。

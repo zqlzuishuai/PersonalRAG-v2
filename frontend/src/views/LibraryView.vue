@@ -190,9 +190,11 @@ async function onDshImported(result) {
       : `DSH 会话内容无变化，已复用 v${result.version_no}`
   const processDetail = result.process_error
     ? `；${result.process_error}`
-    : result.processed
+    : result.is_published
       ? (typeof result.chunk_count === 'number' ? `，已切块索引 ${result.chunk_count} 个片段。` : '，已可检索。')
-      : '，尚未切块处理，可在详情页手动点击「处理」。'
+      : result.processed
+        ? '，已处理但该版本未发布，请在详情页核对最新版本。'
+        : '，尚未切块处理，可在详情页手动点击「处理」。'
   uploadNotice.value = `${action}「${result.title || ''}」${processDetail}`
   offset.value = 0
   await loadDirectory(folderPath.value)

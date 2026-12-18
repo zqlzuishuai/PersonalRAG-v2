@@ -6,7 +6,7 @@ from psycopg.types.json import Jsonb
 
 from answering import AISearchResult, validate_citations
 from config import Settings
-from conversations import ChatNotFound, save_user_message_with_conn
+from conversations import ChatNotFound, expire_answer_runs, save_user_message_with_conn
 from db import user_transaction
 
 
@@ -24,6 +24,7 @@ def start_answer_run(
 
     """创建一个回答运行记录，返回回答运行记录的 UUID"""
     with user_transaction(settings,user_id) as conn:
+        expire_answer_runs(conn, user_id)
         # 确认会话属于用户且未删除
         row=conn.execute(
             """
@@ -112,6 +113,7 @@ def start_answer_run_with_conn(
         ) -> UUID:
 
     """创建一个回答运行记录，返回回答运行记录的 UUID"""
+    expire_answer_runs(conn, user_id)
     # 确认会话属于用户且未删除
     row=conn.execute(
         """
@@ -371,7 +373,8 @@ def finish_answer_run(
                 context_snapshot = %s::jsonb,
                 usage = %s::jsonb,
                 updated_at = now()
-            WHERE id = %s
+            WHERE id = %s AND status='running'
+              AND started_at > clock_timestamp() - interval '10 minutes'
             RETURNING id,answer_message_id
             """,
             (
@@ -414,6 +417,7 @@ def perpare_answer_run(
         if row is None:
             raise ChatNotFound("会话不存在")
 
+        expire_answer_runs(conn, user_id)
     # 3.查询是否已有运行记录
         row=conn.execute(
             """

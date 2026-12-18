@@ -542,12 +542,12 @@ function localTime(value) {
                   </span>
                   <span v-else-if="runsByVersion[version.id]">未处理</span>
                   <button v-if="runErrors[version.id]" type="button" @click="refreshRuns">刷新状态</button>
-                  <button v-if="runsByVersion[version.id] && latestRun(version.id)?.status !== 'failed'"
+                  <button v-if="runsByVersion[version.id]"
                     type="button" :disabled="Boolean(processingVersion) || isRunning(version.id)"
                     @click="startProcessing(version)">处理</button>
                 </div>
                 <p v-if="latestRun(version.id)?.status === 'failed'" class="error">
-                  {{ latestRun(version.id).error_summary || '处理失败' }}。同一配置不会自动重试。
+                  {{ latestRun(version.id).error_summary || '处理失败' }}。可手动重试。
                 </p>
                 <p v-if="runErrors[version.id]" class="error" role="alert">无法读取处理状态：{{ runErrors[version.id] }}</p>
               </li>

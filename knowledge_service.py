@@ -88,8 +88,11 @@ def fetch_knowledge(settings: Settings, user_id: UUID, chunk_id: UUID):
                 c.content,
                 d.title,
                 v.version_no,
+                COALESCE(d.active_run_id = c.run_id, FALSE) AS is_currently_published,
                 c.locator
             FROM rag.chunks as c
+            JOIN rag.published_runs AS pub
+                ON pub.run_id = c.run_id AND pub.user_id = c.user_id
             JOIN rag.documents as d 
                 ON c.document_id = d.id
             JOIN rag.document_versions as v
@@ -111,6 +114,7 @@ def fetch_knowledge(settings: Settings, user_id: UUID, chunk_id: UUID):
             "content": result["content"],
             "title": result["title"],
             "version_no": result["version_no"],
+            "is_currently_published": result["is_currently_published"],
             "locator": result["locator"]
         }
         return returning

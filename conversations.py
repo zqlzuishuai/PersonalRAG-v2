@@ -129,9 +129,20 @@ def list_conversations(settings: Settings, user_id: UUID) -> list[dict]:
         ).fetchall()
 
 
+def expire_answer_runs(conn, user_id: UUID) -> None:
+    conn.execute("""
+        UPDATE rag.answer_runs
+        SET status='failed', finished_at=clock_timestamp(),
+            error_code='timeout', error_summary='问答超时，请手动重试'
+        WHERE user_id=%s AND status='running'
+          AND started_at <= clock_timestamp() - interval '10 minutes'
+    """, (user_id,))
+
+
 def list_messages(settings: Settings, user_id: UUID, conversation_id: UUID) -> list[dict]:
     # LEFT JOIN keeps an existing but empty conversation distinct from a missing one.
     with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        expire_answer_runs(conn, user_id)
         rows = cur.execute(
             '''SELECT m.id, m.role, m.content, m.sequence, a.id AS run_id, a.status
                FROM rag.conversations c

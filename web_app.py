@@ -2492,7 +2492,7 @@ async def confirm_dsh_endpoint(request: Request):
             )
             if isinstance(run_status, dict) and run_status.get("status") == "succeeded":
                 processed = True
-                is_published = bool(run_status.get("is_published", True))
+                is_published = bool(run_status.get("is_published", False))
                 chunk_count = run_status.get("chunk_count")
             else:
                 processed = False

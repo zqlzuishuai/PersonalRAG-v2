@@ -58,6 +58,7 @@ class TaskStore:
             self.chunks.append(params)
         elif "set status = 'succeeded'" in q:
             self.status = "succeeded"
+            row = (self.run,)
         elif q.startswith("update rag.documents"):
             self.active = params[0]
         elif "set status = 'failed'" in q:

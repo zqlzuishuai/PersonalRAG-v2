@@ -106,12 +106,12 @@ def create_app(settings: Settings) -> ASGIApp:
 
     @mcp.tool()
     async def rag_fetch(chunk_id: UUID)-> dict[str,Any]:
-        """RAG检索工具
+        """读取当前或历史已发布片段。历史片段不代表当前知识。
 
         Args:
             chunk_id (UUID): 检索的片段id
         Returns:
-            list: 检索结果
+            dict: 包含 version_no 和 is_currently_published 的片段
         """
         user_id = get_current_user_id()
 

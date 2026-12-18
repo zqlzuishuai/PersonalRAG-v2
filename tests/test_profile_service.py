@@ -190,6 +190,21 @@ class FakeConnection:
     def _execute(self, sql: str, params):
         compact = " ".join(sql.split())
 
+        if "error_code = 'timeout'" in compact or "error_code = 'stale_draft'" in compact:
+            uid, = params
+            stale = "stale_draft" in compact
+            for r in self.store.runs.values():
+                if r["user_id"] != uid or r["status"] not in ("pending_review", "running"):
+                    continue
+                pending = r["status"] == "pending_review"
+                if not stale and (pending or r["started_at"] > self.store._clock - timedelta(minutes=30)):
+                    continue
+                now = self.store.next_now()
+                r.update(status="discarded" if pending else "failed", reviewed_at=now if pending else None,
+                         finished_at=r["finished_at"] or now, error_code="stale_draft" if stale else "timeout")
+                self._validate_run_constraints(r)
+            return []
+
         # ---- documents.py support (for real upsert/read in tests) ----
         if compact.startswith("SELECT pg_advisory_xact_lock"):
             return [(None,)]
@@ -684,6 +699,36 @@ class ProfileServiceTests(unittest.TestCase):
             self.store.documents[res.document_id]["deleted_at"] = datetime.now(timezone.utc)
         return res
 
+    def test_disabled_and_pending_extraction_guards(self):
+        args = self.settings, self.user_a
+        self._ingest_doc(source_key="guard", title="guard", content="text")
+        model = FakeChatModel(self.store, lambda *_: {"general":"sample","hardware":[],"software":[],"skill":[],"preference":""})
+        with self.assertRaises(profile_service.ProfileRunStateError):
+            profile_service.run_profile_extraction(*args, chat_model=model)
+        profile_service.save_profile_config(*args, {"enabled": True})
+        draft = profile_service.run_profile_extraction(*args, chat_model=model)["run"]
+        profile_service.save_profile_config(*args, {"enabled": True})
+        self.assertEqual(profile_service.get_user_memory_profile(*args)["pending_review_run"]["id"], draft["id"])
+        with self.assertRaises(profile_service.ProfileRunStateError):
+            profile_service.run_profile_extraction(*args, chat_model=model, force_reextract=True)
+        profile_service.save_profile_config(*args, {"enabled": False})
+        self.assertIsNone(profile_service.get_user_memory_profile(*args)["pending_review_run"])
+        self.assertEqual(profile_service.get_profile_extraction(*args, draft["id"])["error_code"], "stale_draft")
+        self.assertFalse(self.store.extracted_versions)
+
+    def test_manual_change_blocks_stale_draft_even_after_refresh(self):
+        args = self.settings, self.user_a
+        profile_service.save_profile_config(*args, {"enabled": True})
+        self._ingest_doc(source_key="stale", title="demo", content="text")
+        model = FakeChatModel(self.store, lambda *_: {"general":"old","hardware":[],"software":[],"skill":[],"preference":""})
+        draft = profile_service.run_profile_extraction(*args, chat_model=model)["run"]
+        mem = profile_service.update_user_memory_profile(*args, expected_revision=1, profile_data={"general":"manual"})
+        self.assertIsNone(mem["pending_review_run"])
+        with self.assertRaises(profile_service.ProfileRunStateError):
+            profile_service.apply_profile_extraction(*args, draft["id"], expected_revision=mem["revision"])
+        self.assertEqual(profile_service.get_published_user_profile(*args)["profile_data"]["general"], "manual")
+        self.assertFalse(self.store.extracted_versions)
+
     def test_default_config_and_save_validation_and_custom_dimensions(self):
         cfg = profile_service.get_profile_config(self.settings, self.user_a)
         self.assertFalse(cfg["enabled"])
@@ -829,6 +874,7 @@ class ProfileServiceTests(unittest.TestCase):
             )
 
     def test_extraction_filters_source_type_provider_folder_tags_and_noop_skips_llm(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         folder_a = self.store.add_folder(self.user_a)
         folder_b = self.store.add_folder(self.user_a)
 
@@ -935,6 +981,7 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertNotIn("其他来源会话", fake_model.calls[0][1].content)
 
     def test_happy_path_guards_discard_apply_dedup_and_force_reextract(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         # 预置正式画像：锁定 preference，拉黑硬件 临时测试机
         profile_service.update_user_memory_profile(
             self.settings,
@@ -1084,6 +1131,7 @@ class ProfileServiceTests(unittest.TestCase):
             profile_service.get_profile_extraction(self.settings, self.user_a, uuid4())
 
     def test_limit_remaining_count_and_multibatch_packing(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         for i in range(3):
             self._ingest_doc(
                 source_type="conversation",
@@ -1108,6 +1156,7 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertEqual(res["remaining_count"], 1)
 
     def test_llm_error_and_unreadable_docs_mark_run_failed_without_polluting_profile(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         profile_service.update_user_memory_profile(
             self.settings,
             self.user_a,
@@ -1157,6 +1206,7 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertEqual(runs2[0]["error_code"], "ValueError")
 
     def test_malformed_llm_json_and_type_error_raise_execution_error(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         self._ingest_doc(
             source_type="conversation",
             source_key="dsh:bad-json-1",
@@ -1197,6 +1247,7 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertEqual(str(type_ctx.exception), runs_after[0]["error_summary"])
 
     def test_concurrent_running_extraction_raises_in_progress_and_isolates_tenants(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         self._ingest_doc(
             source_type="conversation",
             source_key="dsh:conc-1",
@@ -1213,6 +1264,7 @@ class ProfileServiceTests(unittest.TestCase):
             metadata={"provider": "dsh"},
         )
 
+        profile_service.save_profile_config(self.settings, self.user_b, {"enabled": True})
         # 模拟模型调用期间同一用户并发发起第二次提取
         def reentrant_handler(_idx, _msgs):
             # 同一用户应触发 ProfileExtractionInProgressError
@@ -1254,6 +1306,7 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertEqual(res_a["status"], "pending_review")
 
     def test_get_published_user_profile_returns_minimal_mcp_payload(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         # 尚未创建任何记录时返回空字典与 None，且仅含 2 个字段
         empty_pub = profile_service.get_published_user_profile(self.settings, self.user_a)
         self.assertEqual(empty_pub, {"profile_data": {}, "updated_at": None})
@@ -1306,6 +1359,7 @@ class ProfileServiceTests(unittest.TestCase):
             self.assertNotIn(forbidden, pub)
 
     def test_multibatch_extraction_invokes_merge_prompt_even_with_empty_profile(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         profile_service.save_profile_config(
             self.settings,
             self.user_a,
@@ -1353,6 +1407,7 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertEqual(run["proposed_profile"]["general"], "合并后的长会话概览")
 
     def test_partial_read_failure_excludes_unreadable_docs_and_document_ids_filter(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         doc_good = self._ingest_doc(
             source_type="conversation",
             source_key="dsh:partial-good",
@@ -1419,6 +1474,7 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertNotIn((self.user_a, doc_other.version_id, res["run"]["config_hash"]), self.store.extracted_versions)
 
     def test_create_chat_model_fallback_and_failure_marks_run_failed(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         self._ingest_doc(
             source_type="conversation",
             source_key="dsh:factory-1",
@@ -1441,6 +1497,7 @@ class ProfileServiceTests(unittest.TestCase):
         mock_factory.assert_called_once_with(self.settings)
         self.assertEqual(res["status"], "pending_review")
 
+        profile_service.discard_profile_extraction(self.settings, self.user_a, res["run"]["id"])
         # 工厂本身抛错时也应把 run 记为 failed
         with patch.object(
             profile_service,
@@ -1454,6 +1511,7 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertNotIn("secret-key", runs[0]["error_summary"])
 
     def test_langchain_structured_output_and_validation_retry_loop(self):
+        profile_service.save_profile_config(self.settings, self.user_a, {"enabled": True})
         self._ingest_doc(
             source_type="conversation",
             source_key="dsh:schema-retry-1",

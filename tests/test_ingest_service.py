@@ -155,6 +155,12 @@ class FakeIngestConnection:
             }
             return [{"id": doc_id}]
 
+        if compact.startswith("SELECT 1 FROM rag.processing_runs"):
+            run, version, uid = params
+            return [(1,) for d in self.store.documents.values()
+                    if d["user_id"] == uid and d["active_run_id"] == run
+                    and d.get("published_version_id") == version]
+
         if compact.startswith("SELECT id, version_no, raw_sha256, storage_key FROM rag.document_versions"):
             doc_id, user_id = params
             versions = [
@@ -231,7 +237,7 @@ class FakeIngestConnection:
                         "latest_version_no": ver["version_no"] if ver else None,
                         "raw_sha256": ver["raw_sha256"] if ver else None,
                         "source_modified_at": ver["source_modified_at"] if ver else None,
-                        "is_published": doc["active_run_id"] is not None,
+                        "is_published": doc.get("published_version_id") == doc["latest_version_id"] and not doc["deleted_at"],
                     })
             return rows
 
@@ -347,7 +353,7 @@ class IngestServiceTests(unittest.TestCase):
         self.assertFalse(third.created_document)
         self.assertTrue(third.created_version)
         self.assertEqual(third.version_no, 2)
-        self.assertTrue(third.is_published)
+        self.assertFalse(third.is_published)
         self.assertEqual(self.store.documents[first.document_id]["active_run_id"], active_run)
         self.assertEqual(self.store.documents[first.document_id]["title"], "调试会话（v2）")
         self.assertEqual(len(self.store.versions), 2)

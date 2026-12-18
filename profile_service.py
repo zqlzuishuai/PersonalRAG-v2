@@ -371,6 +371,28 @@ def _count_pending_sources(cur, user_id: UUID, cfg: dict[str, Any]) -> int:
     return int(row["total_count"]) if row else 0
 
 
+def _expire_profile_runs(cur, user_id: UUID) -> None:
+    cur.execute("""
+        UPDATE rag.profile_extraction_runs
+        SET status = 'failed', finished_at = clock_timestamp(),
+            error_code = 'timeout', error_summary = '提取超时，请手动重试'
+        WHERE user_id = %s AND status = 'running'
+          AND started_at <= clock_timestamp() - interval '30 minutes'
+    """, (user_id,))
+
+
+def _invalidate_drafts(cur, user_id: UUID) -> None:
+    # 调用方持有配置行锁。正在生成的草稿也不能在配置恢复原值后重新生效。
+    cur.execute("""
+        UPDATE rag.profile_extraction_runs
+        SET status = CASE WHEN status = 'running' THEN 'failed' ELSE 'discarded' END,
+            reviewed_at = CASE WHEN status = 'pending_review' THEN clock_timestamp() END,
+            finished_at = COALESCE(finished_at, clock_timestamp()),
+            error_code = 'stale_draft', error_summary = '正式画像或提取规则已变更，草稿已失效'
+        WHERE user_id = %s AND status IN ('pending_review', 'running')
+    """, (user_id,))
+
+
 def _fetch_pending_review_run(cur, user_id: UUID) -> dict[str, Any] | None:
     row = cur.execute(
         f"""
@@ -594,13 +616,17 @@ def save_profile_config(settings: Settings, user_id: UUID, payload: dict) -> dic
         ).fetchone()
         if updated is None:
             raise RuntimeError("保存画像提取配置失败")
-        return _serialize_config_row(updated)
+        saved = _serialize_config_row(updated)
+        if any(saved[k] != current[k] for k in saved if k not in {"created_at", "updated_at"}):
+            _invalidate_drafts(cur, normalized_user_id)
+        return saved
 
 
 def get_user_memory_profile(settings: Settings, user_id: UUID) -> dict:
     """获取用户的正式画像主档、待提取数量及最新待审校草稿。"""
     normalized_user_id = _normalize_uuid(user_id, "user_id")
     with user_transaction(settings, normalized_user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        _expire_profile_runs(cur, normalized_user_id)
         cfg = _ensure_and_load_config(cur, normalized_user_id)
         profile_row = _ensure_and_load_memory_profile(cur, normalized_user_id)
         return _build_memory_profile_response(cur, normalized_user_id, profile_row, cfg)
@@ -622,7 +648,7 @@ def update_user_memory_profile(
         raise ValueError("profile_data 必须是 JSON 对象")
 
     with user_transaction(settings, normalized_user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
-        cfg = _ensure_and_load_config(cur, normalized_user_id)
+        cfg = _ensure_and_load_config(cur, normalized_user_id, for_update=True)
         dimensions = cfg["dimensions"]
         profile_row = _ensure_and_load_memory_profile(cur, normalized_user_id, for_update=True)
 
@@ -660,6 +686,7 @@ def update_user_memory_profile(
         ).fetchone()
         if updated is None:
             raise RuntimeError("更新正式用户画像失败")
+        _invalidate_drafts(cur, normalized_user_id)
         return _build_memory_profile_response(cur, normalized_user_id, updated, cfg)
 
 
@@ -733,7 +760,12 @@ def _claim_extraction_run(
 ) -> tuple[dict[str, Any], dict[str, Any], list[dict[str, Any]], int, dict[str, Any]] | None:
     """短事务 1：加载配置与正式画像、查询待提取文档，并抢占 running 运行锁；无目标时返回 None。"""
     with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
-        cfg = _ensure_and_load_config(cur, user_id)
+        cfg = _ensure_and_load_config(cur, user_id, for_update=True)
+        if not cfg["enabled"]:
+            raise ProfileRunStateError("画像提取已停用，请先启用提取规则")
+        _expire_profile_runs(cur, user_id)
+        if _fetch_pending_review_run(cur, user_id):
+            raise ProfileRunStateError("请先应用或放弃待审校草稿")
         profile_row = _ensure_and_load_memory_profile(cur, user_id)
         where_sql, query_params = _build_candidate_where_clause(
             user_id,
@@ -774,6 +806,7 @@ def _claim_extraction_run(
 
         remaining_count = max(0, total_matching - len(selected_rows))
         config_snapshot = {
+            "base_profile_revision": int(profile_row["revision"]),
             "enabled": cfg["enabled"],
             "source_types": cfg["source_types"],
             "provider_filters": cfg["provider_filters"],
@@ -1076,6 +1109,7 @@ def _complete_extraction_run(
                 proposed_profile = %s,
                 finished_at = now()
             WHERE id = %s AND user_id = %s AND status = 'running'
+              AND started_at > clock_timestamp() - interval '30 minutes'
             RETURNING {_RUN_COLUMNS}
             """,
             (
@@ -1089,7 +1123,7 @@ def _complete_extraction_run(
             ),
         ).fetchone()
     if updated_run is None:
-        raise RuntimeError("保存待审校画像草稿失败")
+        raise ProfileRunStateError("提取已超时或画像规则已变更，请刷新后重试")
     return updated_run
 
 
@@ -1157,7 +1191,7 @@ def run_profile_extraction(
         )
     except Exception as exc:
         error_summary = _mark_run_failed(settings, normalized_user_id, run_id, exc)
-        if isinstance(exc, _NoReadableSourceDocumentsError):
+        if isinstance(exc, (_NoReadableSourceDocumentsError, ProfileRunStateError)):
             raise
         if isinstance(exc, (ValueError, TypeError)):
             raise ProfileExtractionExecutionError(error_summary) from exc
@@ -1184,6 +1218,7 @@ def list_profile_extractions(
     _validate_int_range(offset, "offset", min_value=0)
 
     with user_transaction(settings, normalized_user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        _expire_profile_runs(cur, normalized_user_id)
         rows = cur.execute(
             f"""
             SELECT {_RUN_COLUMNS}
@@ -1203,6 +1238,7 @@ def get_profile_extraction(settings: Settings, user_id: UUID, run_id: UUID) -> d
     normalized_run_id = _normalize_uuid(run_id, "run_id")
 
     with user_transaction(settings, normalized_user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        _expire_profile_runs(cur, normalized_user_id)
         row = cur.execute(
             f"SELECT {_RUN_COLUMNS} FROM rag.profile_extraction_runs WHERE id = %s AND user_id = %s",
             (normalized_run_id, normalized_user_id),
@@ -1229,7 +1265,7 @@ def apply_profile_extraction(
         raise ValueError("profile_data 必须是 JSON 对象")
 
     with user_transaction(settings, normalized_user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
-        cfg = _ensure_and_load_config(cur, normalized_user_id)
+        cfg = _ensure_and_load_config(cur, normalized_user_id, for_update=True)
         dimensions = cfg["dimensions"]
 
         run_row = _lock_pending_review_run(cur, normalized_user_id, normalized_run_id)
@@ -1243,6 +1279,9 @@ def apply_profile_extraction(
             if rejected_items is not None
             else dict(profile_row["rejected_items"] or {})
         )
+        if (not cfg["enabled"] or run_row["config_hash"] != cfg["config_hash"]
+                or run_row["config_snapshot"].get("base_profile_revision") != expected_revision):
+            raise ProfileRunStateError("草稿基于旧画像或旧配置，请重新提取")
         candidate_profile = (
             profile_data
             if profile_data is not None

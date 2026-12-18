@@ -12,7 +12,7 @@ from answer_runs import (
 )
 from answering import create_chat_model, generate_system_message
 from config import Settings
-from conversations import ChatNotFound
+from conversations import ChatNotFound, expire_answer_runs
 from db import user_transaction
 
 
@@ -23,6 +23,7 @@ def get_answer_run_result(
         )-> dict:
     """获取指定用户的回答运行结果及其引用信息。"""
     with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        expire_answer_runs(conn, user_id)
         row=cur.execute(
             """
             SELECT 

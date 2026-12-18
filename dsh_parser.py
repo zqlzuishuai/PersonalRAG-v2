@@ -223,7 +223,11 @@ def _build_source_key(
             candidate = f"dsh:{clean_ws}/{session_part}"
         else:
             candidate = f"dsh:{session_part}"
-        return candidate[:255]
+        if len(candidate) <= 255:
+            return candidate
+        # 不猜测旧截断键的归属，避免将不同会话追加到同一文档。
+        identity = json.dumps([workspace, session_part], ensure_ascii=False)
+        return "dsh:sha256:" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
     canonical = json.dumps(turns, ensure_ascii=False, sort_keys=True)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]

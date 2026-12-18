@@ -582,7 +582,6 @@ def upsert_source_document(
                 (doc["id"], user_id),
             ).fetchone()
 
-        is_published = doc["active_run_id"] is not None
         if latest is not None and latest["raw_sha256"] == file_hash:
             previous_path = storage_path(root, latest["storage_key"])
             try:
@@ -607,6 +606,11 @@ def upsert_source_document(
                     f"UPDATE rag.documents SET {set_clause} WHERE id = %s AND user_id = %s",
                     (*update_params, doc["id"], user_id),
                 )
+            # 文档可能仍由旧版本提供检索；只判断这次复用的版本。
+            is_published = doc["active_run_id"] is not None and cur.execute(
+                "SELECT 1 FROM rag.processing_runs WHERE id = %s AND version_id = %s AND user_id = %s",
+                (doc["active_run_id"], latest["id"], user_id),
+            ).fetchone() is not None
             return SourceUpsertResult(
                 document_id=doc["id"],
                 version_id=latest["id"],
@@ -671,7 +675,7 @@ def upsert_source_document(
             source_key=source_key,
             created_document=created_document,
             created_version=True,
-            is_published=is_published,
+            is_published=False,
         )
 
 
@@ -701,7 +705,11 @@ def get_source_documents_status(
                    v.version_no AS latest_version_no,
                    v.raw_sha256,
                    v.source_modified_at,
-                   (d.active_run_id IS NOT NULL) AS is_published
+                   (d.deleted_at IS NULL AND EXISTS (
+                       SELECT 1 FROM rag.processing_runs r
+                       WHERE r.id = d.active_run_id AND r.user_id = d.user_id
+                         AND r.version_id = d.latest_version_id
+                   )) AS is_published
             FROM rag.documents AS d
             LEFT JOIN rag.document_versions AS v
               ON v.id = d.latest_version_id AND v.user_id = d.user_id

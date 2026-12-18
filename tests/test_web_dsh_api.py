@@ -38,6 +38,54 @@ class WebDshApiTests(unittest.TestCase):
     ORIGIN = "https://rag.example.test"
     USER_ID = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 
+    def test_long_workspace_preserves_distinct_sessions(self):
+        from dsh_parser import _build_source_key
+        def key(sid):
+            return _build_source_key(sid, "x" * 260, [])
+
+        self.assertNotEqual(key("A"), key("B"))
+        self.assertLessEqual(len(key("A")), 255)
+
+    def test_confirm_v2_with_published_v1_retries_until_published(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from uuid import uuid4
+        from tests.test_ingest_service import FakeIngestStore
+
+        for p in self._logged_in_client():
+            self.enterContext(p)
+        app = create_app()
+        store = FakeIngestStore(self.USER_ID)
+        self.enterContext(patch("documents.user_transaction", store.transaction))
+        client = self.enterContext(TestClient(app, base_url=self.ORIGIN))
+        app.state.settings = SimpleNamespace(raw_storage_dir=Path(self.enterContext(TemporaryDirectory())))
+        headers = {"Origin": self.ORIGIN}
+        client.post("/api/auth/login", headers=headers, json={"login_name":"alice","password":"secret-password"})
+
+        def submit(text, auto=True):
+            r = client.post("/api/dsh/confirm", headers=headers, json={
+                "source_key":"dsh:session-a", "title":"demo", "content":text, "auto_process":auto})
+            self.assertIn(r.status_code, (200, 201), r.text)
+            return r.json()
+
+        with patch("web_app.process_version") as process:
+            v1 = submit("first", False)
+            doc = store.documents[UUID(v1["document_id"])]
+            doc["active_run_id"] = uuid4()
+            doc["published_version_id"] = UUID(v1["version_id"])
+            process.return_value = {"status":"failed"}
+            v2 = submit("next")
+            self.assertFalse(v2["is_published"])
+            self.assertTrue(v2["process_error"])
+            process.assert_called_once()
+            process.return_value = {"status":"succeeded", "is_published":True}
+            retry = submit("next")
+            self.assertEqual(v2["version_id"], retry["version_id"])
+            self.assertTrue(retry["is_published"])
+            doc["published_version_id"] = UUID(retry["version_id"])
+            self.assertTrue(submit("next")["is_published"])
+            self.assertEqual(process.call_count, 2)
+
     def _logged_in_client(self):
         env = {
             "PERSONALRAG_WEB_SESSION_SECRET": "test-session-secret",
