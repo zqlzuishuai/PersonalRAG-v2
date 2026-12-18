@@ -2,6 +2,8 @@
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { DropdownMenuContent, DropdownMenuItem, DropdownMenuPortal, DropdownMenuRoot, DropdownMenuTrigger } from 'reka-ui'
+import DocumentReader from '../components/DocumentReader.vue'
+import OriginalEditor from '../components/OriginalEditor.vue'
 import WorkOverlay from '../components/WorkOverlay.vue'
 import AppIcon from '../components/AppIcon.vue'
 
@@ -11,13 +13,16 @@ const endpoint = computed(() => '/api/documents/' + encodeURIComponent(route.par
 const libraryLink = computed(() => ({ path: '/library', query: { folder: route.query.folder, scope: route.query.scope } }))
 const fromSearch = computed(() => route.query.from === 'search')
 const document = ref(null)
-const historicalVersionId = ref(null)
+const historicalVersionId = computed(() => {
+  const id = route.query.version
+  return typeof id === 'string' && id && id !== document.value?.latest_version_id ? id : null
+})
 const readerVersionId = computed(() => historicalVersionId.value ?? document.value?.latest_version_id)
 const original = ref(null)
+const editingOriginal = ref(false)
 const originalLoading = ref(false)
 const originalError = ref('')
-const readerHeading = ref(null)
-const readerText = ref(null)
+const historyOpen = ref(false)
 const originalRetry = ref(0)
 const confirmingRecycle = ref(false)
 const recycling = ref(false)
@@ -40,7 +45,6 @@ let disposed = false
 const detailError = ref('')
 const historyError = ref('')
 const uploadError = ref('')
-const notice = ref('')
 const loading = ref(false)
 const loadingHistory = ref(false)
 const uploading = ref(false)
@@ -221,6 +225,7 @@ function schedulePoll(page) {
 async function startProcessing(version) {
   if (processingVersion.value || isRunning(version.id)) return
   const target = endpoint.value
+  editNotice.value = ''
   processingVersion.value = version.id
   processError.value = ''
   refreshRuns()
@@ -283,17 +288,18 @@ watch(endpoint, () => {
   recycleError.value = ''
   editNotice.value = ''
   document.value = null
-  historicalVersionId.value = null
   versions.value = []
   offset.value = 0
   hasNext.value = false
   uploadError.value = ''
+  editingOriginal.value = false
+  historyOpen.value = false
   uploadOpen.value=false;uploadDirty.value=false
-  notice.value = ''
   loadDetail()
   loadHistory()
 }, { immediate: true })
 
+// A citation can supply a historical version before document metadata arrives.
 watch([endpoint, readerVersionId, originalRetry], async ([url, versionId], _, onCleanup) => {
   original.value = null
   originalError.value = ''
@@ -311,15 +317,24 @@ watch([endpoint, readerVersionId, originalRetry], async ([url, versionId], _, on
   } finally {
     if (!signal.aborted) originalLoading.value = false
   }
-})
+}, { immediate: true })
 
 async function selectOriginal(versionId) {
-  historicalVersionId.value = versionId === document.value.latest_version_id ? null : versionId
+  const version = versionId === document.value.latest_version_id ? undefined : versionId
+  await router.replace({ query: { ...route.query, version } })
+  historyOpen.value = false
+}
+
+async function originalSaved(result) {
+  editingOriginal.value = false
+  editNotice.value = result.created_version
+    ? `原文已保存为 v${result.version_no}，尚未发布。请打开「历史」并点击「处理」。`
+    : '正文没有变化，已保留当前版本。'
+  const target = endpoint.value
+  document.value.latest_version_id = result.version_id
   await nextTick()
-  if (readerText.value) readerText.value.scrollTop = 0
-  if (window.matchMedia('(max-width: 980px)').matches) {
-    readerHeading.value?.focus()
-  }
+  if (route.query.version) await router.replace({ query: { ...route.query, version: undefined } })
+  if (!disposed && target === endpoint.value) await Promise.all([loadDetail(), loadHistory()])
 }
 
 async function uploadVersion(event) {
@@ -329,7 +344,6 @@ async function uploadVersion(event) {
   const file = data.get('file')
   const target = endpoint.value
   uploadError.value = ''
-  notice.value = ''
   if (!(file instanceof File) || !/\.(txt|md)$/i.test(file.name.trim())) {
     uploadError.value = '请选择 .txt 或 .md 文件。'
     return
@@ -344,11 +358,13 @@ async function uploadVersion(event) {
     if (endpoint.value !== target) return
     form.reset()
     uploadDirty.value=false;uploadOpen.value=false
-    notice.value = result.created_version
+    editNotice.value = result.created_version
       ? '已上传 v' + result.version_no + '。'
       : '内容与最新版本一致，已复用 v' + result.version_no + '。'
     await Promise.all([loadDetail(), loadHistory()])
-    if (endpoint.value === target && result.created_version) historicalVersionId.value = null
+    if (endpoint.value === target && result.created_version && route.query.version) {
+      await router.replace({ query: { ...route.query, version: undefined } })
+    }
   } catch (error) {
     if (endpoint.value === target) uploadError.value = error.message
   } finally {
@@ -428,6 +444,7 @@ function localTime(value) {
     </div>
 
     <template v-if="document">
+      <p v-if="document.preview" class="page-description">本地演示 · 编辑和处理仅在内存中生效，不会修改真实资料。</p>
       <p v-if="editNotice" class="detail-notice" role="status">{{ editNotice }}</p>
 
       <WorkOverlay v-if="edit" :kind="edit==='title'?'modal':'drawer'" :title="edit==='title'?'修改资料标题':edit==='tags'?'编辑标签':'移动资料'" :busy="saving" :dirty="editDirty" @close="closeEditor"><form id="document-edit" @submit.prevent="saveEdit">
@@ -463,25 +480,26 @@ function localTime(value) {
 
       <WorkOverlay v-if="uploadOpen" title="上传新版本" :description="document.title" :busy="uploading" :dirty="uploadDirty" @close="uploadOpen=false;uploadDirty=false"><form id="version-upload" @submit.prevent="uploadVersion"><div class="upload-drop"><AppIcon name="upload"/><label for="version-file">选择新版本原文</label><input id="version-file" type="file" name="file" accept=".txt,.md" required :disabled="uploading" @change="uploadDirty=!!$event.target.files?.length"/><small>UTF-8 TXT / Markdown · 最大 10 MiB</small></div><p>历史原文将保留。手动处理成功后，检索会使用新版本。</p><p v-if="uploadError" class="error" role="alert">{{uploadError}}</p></form><template #footer="{close}"><button type="button" :disabled="uploading" @click="close">取消</button><button type="submit" form="version-upload" class="primary" :disabled="uploading">{{uploading?'正在上传…':'上传新版本'}}</button></template></WorkOverlay>
 
-      <div class="detail-layout">
-        <section class="detail-reader" aria-labelledby="original-title">
-          <header class="detail-panel-heading detail-reader-heading">
-            <h2 id="original-title" ref="readerHeading" tabindex="-1">原文<span v-if="original"> · v{{ original.version_no }}</span></h2>
-            <button v-if="historicalVersionId" type="button" @click="selectOriginal(document.latest_version_id)">查看最新原文</button>
-          </header>
-          <div class="detail-reader-body" :class="{ 'is-reading': original && original.content !== '' }" :aria-busy="originalLoading">
-            <p v-if="originalLoading" role="status">正在读取原文…</p>
-            <template v-else-if="originalError">
-              <p role="alert">{{ originalError }}</p>
-              <button type="button" @click="originalRetry++">重试读取</button>
-            </template>
-            <p v-else-if="!original">还没有原文版本。</p>
-            <p v-else-if="original.content === ''">此版本的原文为空。</p>
-            <pre v-else ref="readerText" class="detail-original-text" tabindex="0" aria-labelledby="original-title">{{ original.content }}</pre>
-          </div>
-        </section>
-        <section class="detail-versions" aria-labelledby="history-title">
-          <header class="detail-panel-heading"><h2 id="history-title">版本历史</h2></header>
+      <OriginalEditor v-if="editingOriginal" :endpoint="endpoint" :title="document.title"
+        :version-id="readerVersionId" :original="original"
+        @close="editingOriginal = false" @saved="originalSaved" />
+      <DocumentReader v-if="original && original.content !== ''" :key="readerVersionId"
+        :original="original" :version="readerVersionId" :title="document.title" :historical="!!historicalVersionId"
+        @latest="selectOriginal(document.latest_version_id)" @history="historyOpen = true"
+        @edit="editingOriginal = true; editNotice = ''" />
+      <section v-else class="data-section detail-reader-body" :aria-busy="originalLoading">
+        <p v-if="originalLoading" role="status">正在读取原文…</p>
+        <template v-else-if="originalError">
+          <p role="alert">{{ originalError }}</p>
+          <button @click="originalRetry++">重试读取</button>
+        </template>
+        <p v-else>{{ original ? '此版本的原文为空。' : '还没有原文版本。' }}</p>
+        <button v-if="historicalVersionId" @click="selectOriginal(document.latest_version_id)">查看最新原文</button>
+        <button v-else-if="original && ['text/plain','text/markdown'].includes(original.media_type)" @click="editingOriginal = true">编辑原文</button>
+        <button @click="historyOpen = true">版本历史</button>
+      </section>
+      <WorkOverlay v-if="historyOpen" title="版本历史" :description="document.title" @close="historyOpen = false">
+        <section class="detail-versions">
           <p v-if="processError" class="detail-panel-message error" role="alert">{{ processError }}</p>
           <p v-if="loadingHistory" class="detail-panel-message" role="status">正在读取版本…</p>
           <div v-else-if="historyError" class="detail-panel-message">
@@ -497,7 +515,7 @@ function localTime(value) {
                     :aria-label="'查看 v' + version.version_no + ' 原文'"
                     :aria-pressed="readerVersionId === version.id"
                     @click="selectOriginal(version.id)">v{{ version.version_no }}</button>
-                  <span v-if="version.id === document.latest_version_id" class="latest">最新上传</span>
+                  <span v-if="version.id === document.latest_version_id" class="latest">最新原文</span>
                   <span v-if="runsByVersion[version.id]?.some(run => run.is_published)" class="latest">当前可检索</span>
                 </div>
                 <div class="detail-version-meta">
@@ -530,7 +548,7 @@ function localTime(value) {
             </div>
           </template>
         </section>
-      </div>
+      </WorkOverlay>
       <WorkOverlay v-if="confirmingRecycle" kind="modal" title="将资料移入回收站？" :busy="recycling" @close="confirmingRecycle=false;recycleError=''" ><p>「{{document.title}}」将移入回收站，之后可以恢复到原目录。</p><p v-if="recycleError" class="error" role="alert">{{recycleError}}</p><template #footer="{close}"><button type="button" :disabled="recycling" @click="close">取消</button><button type="button" class="danger" :disabled="recycling" @click="recycle">{{recycling?'正在移入…':'移入回收站'}}</button></template></WorkOverlay>
     </template>
   </main>

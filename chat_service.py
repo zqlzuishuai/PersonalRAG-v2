@@ -10,8 +10,9 @@ from answer_runs import (
 from answer_runs import (
     perpare_answer_run as prepare_answer_run,
 )
-from answering import generate_system_message
+from answering import create_chat_model, generate_system_message
 from config import Settings
+from conversations import ChatNotFound
 from db import user_transaction
 
 
@@ -47,25 +48,25 @@ def get_answer_run_result(
         ).fetchone()
 
         if row is None:
-            raise ValueError(f"回答运行不存在或不属于用户 {user_id}: {run_id}")
+            raise ChatNotFound("回答不存在")
         # assert isinstance(row,dict)
         row["citations"] = []
 
         if row["status"] == "succeeded":
             row["citations"] = cur.execute(
                 """
-                SELECT 
-                    citation_no,
-                    document_id,
-                    version_id,
-                    chunk_id,
-                    locator,
-                    quote,
-                    source_status
-                FROM rag.citations
-                WHERE answer_message_id = %s
-                    AND user_id = %s
-                ORDER BY citation_no
+                SELECT c.citation_no, c.document_id, c.version_id, c.chunk_id,
+                       CASE WHEN d.id IS NOT NULL THEN c.locator ELSE '{}'::jsonb END AS locator,
+                       CASE WHEN d.id IS NOT NULL THEN c.quote ELSE '' END AS quote,
+                       CASE WHEN d.id IS NULL THEN 'deleted' ELSE c.source_status END AS source_status,
+                       d.title, v.version_no
+                FROM rag.citations c
+                LEFT JOIN rag.documents d ON d.id=c.document_id AND d.user_id=c.user_id
+                    AND d.deleted_at IS NULL
+                LEFT JOIN rag.document_versions v ON v.id=c.version_id
+                    AND v.document_id=d.id AND v.user_id=c.user_id
+                WHERE c.answer_message_id = %s AND c.user_id = %s
+                ORDER BY c.citation_no
                 """,
                 (row["answer_message_id"],user_id)
             ).fetchall()
@@ -81,9 +82,9 @@ def ask_question(
         conversation_id: UUID, 
         query: str, 
         client_request_id: UUID,
-        chat_model: BaseChatModel
+        chat_model: BaseChatModel | None = None
         ):
-    """111"""
+    """复用同一请求的持久化结果；仅在新运行需要生成时构建模型。"""
     # 网页端请求的 user_id 是 str，转换为 UUID 以便在数据库中使用。
     user_id = UUID(str(user_id))
     conversation_id = UUID(str(conversation_id))
@@ -111,7 +112,7 @@ def ask_question(
         result = generate_system_message(
             settings,
             user_id,
-            chat_model,
+            chat_model if chat_model is not None else create_chat_model(settings),
             query,
         )
         finish_answer_run(
@@ -142,7 +143,7 @@ def ask_question(
 
         except Exception as recovery_error:
             original_error.add_note(
-                "核对火记录任务状态失败："
+                "核对运行记录状态失败："
                 + type(recovery_error).__name__
             )
 

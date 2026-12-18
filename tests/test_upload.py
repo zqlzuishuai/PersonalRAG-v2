@@ -48,6 +48,38 @@ class UploadTests(unittest.TestCase):
     def upload(self, document_id=None):
         return documents.upload_file(self.settings, self.user, self.source, document_id)
 
+    def test_edit_preserves_history_type_and_publication(self):
+        first = documents.upload_bytes(self.settings, self.user, "notes.md", b"# A")
+        doc = self.store.documents[first.document_id]
+        doc["active_run_id"] = published = uuid4()
+        def edit(text):
+            return documents.edit_document(self.settings, self.user, first.document_id, first.version_id, text)
+        self.assertFalse(edit("# A").created_version)
+        saved = edit("# 中文")
+        self.assertEqual(saved.version_no, 2)
+        self.assertTrue(saved.storage_key.endswith(".md"))
+        self.assertEqual(self.store.versions[saved.version_id]["media_type"], "text/markdown")
+        self.assertEqual((self.settings.raw_storage_dir / first.storage_key).read_bytes(), b"# A")
+        self.assertEqual((self.settings.raw_storage_dir / saved.storage_key).read_text(encoding="utf-8"), "# 中文")
+        self.assertEqual(doc["active_run_id"], published)
+        with self.assertRaises(documents.EditConflictError):
+            edit("# 冲突")
+        self.assertEqual(len(list(self.settings.raw_storage_dir.rglob("*.md"))), 2)
+
+    def test_edit_rejects_invalid_base_format_or_missing_file(self):
+        first = self.upload()
+        args = self.settings, self.user, first.document_id, first.version_id
+        with self.assertRaises(documents.EditTooLargeError):
+            documents.edit_document(*args, "中" * 3500000)
+        with self.assertRaises(documents.DocumentNotFoundError):
+            documents.edit_document(self.settings, self.user, uuid4(), first.version_id, "test")
+        (self.settings.raw_storage_dir / first.storage_key).unlink()
+        with self.assertRaises(documents.DocumentContentUnavailableError):
+            documents.edit_document(*args, "test")
+        unsupported = documents.upload_bytes(self.settings, self.user, "other.bin", b"abcd")
+        with self.assertRaises(documents.UnsupportedDocumentContentError):
+            documents.edit_document(self.settings, self.user, unsupported.document_id, unsupported.version_id, "test")
+
     def test_new_upload_persists_bytes_and_sets_latest(self):
         result = self.upload()
         version = next(iter(self.store.versions.values()))

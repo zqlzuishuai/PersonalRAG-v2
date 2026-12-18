@@ -1,9 +1,12 @@
 
+import hashlib
 import logging
+import os
 from ipaddress import ip_address
 from pathlib import Path
 from uuid import UUID
 
+from psycopg import Error as PsycopgError
 from psycopg.errors import UniqueViolation
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -14,9 +17,26 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
-from auth import authenticate_password
+from auth import (
+    MAX_AVATAR_SIZE,
+    authenticate_password,
+    change_password,
+    delete_user_avatar,
+    get_active_user_profile,
+    read_user_avatar,
+    revoke_mcp_token,
+    rotate_mcp_token,
+    save_user_avatar,
+    set_mcp_write_enabled,
+    update_display_name,
+)
 from config import env_bool, load_settings, required_env
 from documents import (
+    MAX_TEXT_BYTES,
+    DocumentNotFoundError,
+    EditConflictError,
+    EditTooLargeError,
+    edit_document,
     DocumentContentUnavailableError,
     DocumentRestoreConflictError,
     FolderNotFoundError,
@@ -46,15 +66,73 @@ from folder import (
 )
 from knowledge_service import search_knowledge
 from origin_guard import origin_allowed
+from web_chat import handle_chat
 from processing import (
     VersionNotFoundError,
     list_version_processing_runs,
     process_version,
 )
-from registration import RegistrationGuard, register_endpoint
+from registration import (
+    LoginGuard,
+    RegistrationGuard,
+    client_address,
+    register_endpoint,
+    turnstile_site_key,
+)
 
 logger = logging.getLogger(__name__)
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+MAX_FILE_SIZE = MAX_TEXT_BYTES
+# 敏感认证/凭据接口统一禁止浏览器与中间代理缓存。
+NO_STORE_HEADERS = {"Cache-Control": "private, no-store"}
+DEFAULT_MCP_PUBLIC_URL = "https://mcp.191226269.xyz/mcp"
+
+
+def _mcp_public_url() -> str:
+    """读取展示给用户的公网 MCP 接入地址，未配置时回落默认域名。"""
+    value = os.getenv("PERSONALRAG_MCP_PUBLIC_URL", "").strip()
+    return value or DEFAULT_MCP_PUBLIC_URL
+
+
+def _avatar_url_for(storage_key: str | None) -> str | None:
+    """生成带短哈希版本号的同源头像 URL（不暴露真实磁盘相对路径，且换图自动破缓存）。"""
+    if not storage_key:
+        return None
+    version = hashlib.sha256(storage_key.encode("utf-8")).hexdigest()[:12]
+    return f"/api/auth/avatar?v={version}"
+
+
+async def require_active_user(
+    request: Request,
+    *,
+    headers: dict[str, str] | None = None,
+) -> tuple[dict | None, Response | None]:
+    """校验当前会话对应的账号在数据库中仍处于 active 状态。
+
+    设计目的：保证管理员禁用账号后，Web 既有 8 小时签名 Cookie 与 MCP Bearer Token
+    能够同步立即失效，而不会出现“MCP 已禁用但 Web 还能继续用”的状态分裂。
+    """
+    raw_user_id = request.session.get("user_id")
+    if not raw_user_id:
+        return None, JSONResponse({"error": "未登录"}, status_code=401, headers=headers)
+
+    try:
+        profile = await run_in_threadpool(
+            get_active_user_profile,
+            request.app.state.settings,
+            raw_user_id,
+        )
+    except PsycopgError:
+        return None, JSONResponse({"error": "认证服务暂不可用"}, status_code=503, headers=headers)
+
+    if profile is None:
+        # 账号已停用或不存在，立即清理当前浏览器会话 Cookie。
+        request.session.clear()
+        return None, JSONResponse(
+            {"error": "账号已失效或已停用，请重新登录"},
+            status_code=401,
+            headers=headers,
+        )
+    return profile, None
 
 def _is_plain_http(request):
     """Cloudflare Tunnel 同时接受 http 和 https；明文页面会让 Secure Cookie 失效，
@@ -117,7 +195,17 @@ def create_app():
 
     routes=[
             Route("/api/healthz",healthz,methods=["GET"]),
+            Route("/api/auth/config",auth_config_endpoint,methods=["GET"]),
             Route("/api/auth/me",get_current_user_id,methods=["GET"]),
+            Route("/api/auth/account",get_account_endpoint,methods=["GET"]),
+            Route("/api/auth/profile",update_profile_endpoint,max_body_size=2048,methods=["PATCH"]),
+            Route("/api/auth/avatar",get_avatar_endpoint,methods=["GET"]),
+            Route("/api/auth/avatar",upload_avatar_endpoint,max_body_size=MAX_AVATAR_SIZE + 256*1024,methods=["POST"]),
+            Route("/api/auth/avatar",delete_avatar_endpoint,methods=["DELETE"]),
+            Route("/api/auth/mcp-token",rotate_mcp_token_endpoint,max_body_size=1024,methods=["POST"]),
+            Route("/api/auth/mcp-token",revoke_mcp_token_endpoint,methods=["DELETE"]),
+            Route("/api/auth/mcp-write",set_mcp_write_endpoint,max_body_size=1024,methods=["PUT"]),
+            Route("/api/auth/password",change_password_endpoint,max_body_size=4096,methods=["POST"]),
             Route("/api/auth/login",login,methods=["POST"]),
             Route("/api/auth/register",register_endpoint,max_body_size=4096,methods=["POST"]),
             Route("/api/auth/logout",logout,methods=["POST"]),
@@ -128,6 +216,9 @@ def create_app():
             Route("/api/folders",create_folder_endpoint,methods=["POST"]),
             Route("/api/folders/{folder_id}",rename_folder_endpoint,methods=["PATCH"]),
             Route("/api/documents/{document_id}",get_document_endpoint,methods=["GET"]),
+            # A byte can expand to six characters in an escaped JSON string.
+            Route("/api/documents/{document_id}/edits", edit_document_endpoint,
+                  max_body_size=6 * MAX_FILE_SIZE + 1024, methods=["POST"]),
             Route("/api/documents/{document_id}/versions",list_document_versions_endpoint,methods=["GET"]),
             Route("/api/documents/{document_id}/versions/{version_id}/content",read_document_version_content_endpoint,methods=["GET"]),
             Route("/api/documents/{document_id}/versions",upload_bytes_with_document_id_endpoint,max_body_size=MAX_FILE_SIZE + 1024*1024,methods=["POST"]),
@@ -143,6 +234,10 @@ def create_app():
             Route("/api/folders/{folder_id}/restore", restore_folder_tree_endpoint, methods=["POST"]),
             Route("/api/versions/{version_id}/process",process_version_endpoint,methods=["POST"]),
             Route("/api/versions/{version_id}/processing-runs",list_version_processing_runs_endpoint,methods=["GET"]),
+            Route("/api/conversations", chat_endpoint, methods=["GET", "POST"], max_body_size=4096),
+            Route("/api/conversations/{conversation_id}/answers", chat_endpoint, methods=["POST"], max_body_size=65536),
+            Route("/api/conversations/{conversation_id}/messages", chat_endpoint, methods=["GET"]),
+            Route("/api/answer-runs/{run_id}", chat_endpoint, methods=["GET"]),
             Route("/api/search",search_knowledge_endpoint,methods=["POST"])
         ]
     app = Starlette(
@@ -153,21 +248,350 @@ def create_app():
 
     app.state.settings = load_settings()
     app.state.registration_guard = RegistrationGuard()
+    app.state.login_guard = LoginGuard()
     app.state.web_origin = required_env("PERSONALRAG_WEB_ORIGIN")
     if env_bool("PERSONALRAG_WEB_SERVE_FRONTEND", default=False):
         from web_frontend import add_frontend_routes
         add_frontend_routes(app, Path(__file__).resolve().parent / "frontend" / "dist")
     return app
 
+async def chat_endpoint(request: Request):
+    if request.method == "POST" and not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+    return await handle_chat(request, profile["id"])
+
+
+async def auth_config_endpoint(request: Request):
+    """公开认证配置接口：供注册页判断注册是否开放以及是否需要渲染 Turnstile。"""
+    return JSONResponse(
+        {
+            "registration_open": env_bool("PERSONALRAG_WEB_REGISTRATION_OPEN", default=False),
+            "turnstile_site_key": turnstile_site_key(),
+        },
+        status_code=200,
+        headers=NO_STORE_HEADERS,
+    )
+
+
 async def get_current_user_id(request: Request):
-    # if request.headers.get("origin") != request.app.state.web_origin:
-    #     return JSONResponse({"error": "请求来源不允许"}, status_code=403)
+    """会话探活接口：核验 Cookie 对应账号仍处于 active 状态。"""
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    return JSONResponse(
+        {"user_id": str(profile["id"])},
+        status_code=200,
+        headers=NO_STORE_HEADERS,
+    )
 
-    return JSONResponse({"user_id": user_id},status_code=200)
+
+async def get_account_endpoint(request: Request):
+    """返回当前登录账号资料与 MCP 凭据状态摘要（不返回任何密钥、哈希或磁盘路径）。"""
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    avatar_key = profile.get("avatar_storage_key")
+    return JSONResponse(
+        {
+            "user_id": str(profile["id"]),
+            "login_name": profile["login_name"],
+            "display_name": profile.get("display_name"),
+            "has_avatar": bool(avatar_key),
+            "avatar_url": _avatar_url_for(avatar_key),
+            "has_mcp_token": bool(profile["has_mcp_token"]),
+            "mcp_write_enabled": bool(profile["mcp_write_enabled"]),
+            "mcp_endpoint": _mcp_public_url(),
+        },
+        status_code=200,
+        headers=NO_STORE_HEADERS,
+    )
+
+
+async def update_profile_endpoint(request: Request):
+    """更新当前登录用户的展示昵称（传空串或 null 时清空昵称）。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "请求体必须是有效的JSON"}, status_code=400, headers=NO_STORE_HEADERS)
+
+    if not isinstance(body, dict) or "display_name" not in body:
+        return JSONResponse({"error": "请提供 display_name 字段"}, status_code=400, headers=NO_STORE_HEADERS)
+
+    try:
+        updated_name = await run_in_threadpool(
+            update_display_name,
+            request.app.state.settings,
+            profile["id"],
+            body["display_name"],
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS)
+    except PermissionError:
+        request.session.clear()
+        return JSONResponse({"error": "账号已失效或已停用，请重新登录"}, status_code=401, headers=NO_STORE_HEADERS)
+    except PsycopgError:
+        return JSONResponse({"error": "资料保存服务暂不可用，请稍后重试"}, status_code=503, headers=NO_STORE_HEADERS)
+
+    return JSONResponse(
+        {
+            "display_name": updated_name,
+            "message": "昵称已更新" if updated_name else "已清除自定义昵称",
+        },
+        status_code=200,
+        headers=NO_STORE_HEADERS,
+    )
+
+
+async def get_avatar_endpoint(request: Request):
+    """返回当前登录用户自己的头像图片字节（禁止内容嗅探，仅私有缓存）。"""
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    avatar_key = profile.get("avatar_storage_key")
+    if not avatar_key:
+        return Response(status_code=404, headers=NO_STORE_HEADERS)
+
+    loaded = await run_in_threadpool(
+        read_user_avatar,
+        request.app.state.settings,
+        profile["id"],
+        avatar_key,
+    )
+    if loaded is None:
+        return Response(status_code=404, headers=NO_STORE_HEADERS)
+
+    content, media_type = loaded
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+async def upload_avatar_endpoint(request: Request):
+    """上传并替换当前登录用户的头像图片（仅支持真实 PNG / JPEG / WebP，≤ 2 MB）。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    async with request.form(max_files=1, max_fields=0) as form:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            return JSONResponse({"error": "请选择要上传的头像图片"}, status_code=400, headers=NO_STORE_HEADERS)
+        content = await file.read(MAX_AVATAR_SIZE + 1)
+
+    if not content:
+        return JSONResponse({"error": "上传的图片文件为空"}, status_code=400, headers=NO_STORE_HEADERS)
+    if len(content) > MAX_AVATAR_SIZE:
+        return JSONResponse({"error": "头像图片大小不能超过 2 MB"}, status_code=413, headers=NO_STORE_HEADERS)
+
+    try:
+        storage_key = await run_in_threadpool(
+            save_user_avatar,
+            request.app.state.settings,
+            profile["id"],
+            content,
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=415, headers=NO_STORE_HEADERS)
+    except PermissionError:
+        request.session.clear()
+        return JSONResponse({"error": "账号已失效或已停用，请重新登录"}, status_code=401, headers=NO_STORE_HEADERS)
+    except (PsycopgError, OSError):
+        logger.exception("头像保存失败，user_id=%s", profile["id"])
+        return JSONResponse({"error": "头像保存失败，请稍后重试"}, status_code=503, headers=NO_STORE_HEADERS)
+
+    return JSONResponse(
+        {
+            "has_avatar": True,
+            "avatar_url": _avatar_url_for(storage_key),
+            "message": "头像已更新",
+        },
+        status_code=200,
+        headers=NO_STORE_HEADERS,
+    )
+
+
+async def delete_avatar_endpoint(request: Request):
+    """移除当前登录用户的自定义头像并恢复默认首字母/图标显示。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    try:
+        await run_in_threadpool(
+            delete_user_avatar,
+            request.app.state.settings,
+            profile["id"],
+        )
+    except PermissionError:
+        request.session.clear()
+        return JSONResponse({"error": "账号已失效或已停用，请重新登录"}, status_code=401, headers=NO_STORE_HEADERS)
+    except PsycopgError:
+        return JSONResponse({"error": "移除头像失败，请稍后重试"}, status_code=503, headers=NO_STORE_HEADERS)
+
+    return Response(status_code=204, headers=NO_STORE_HEADERS)
+
+
+async def rotate_mcp_token_endpoint(request: Request):
+    """生成或轮换个人 MCP Bearer Token，明文仅在此响应中返回一次。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    try:
+        raw_token = await run_in_threadpool(
+            rotate_mcp_token,
+            request.app.state.settings,
+            profile["id"],
+        )
+    except PermissionError:
+        request.session.clear()
+        return JSONResponse({"error": "账号已失效或已停用，请重新登录"}, status_code=401, headers=NO_STORE_HEADERS)
+    except PsycopgError:
+        return JSONResponse({"error": "凭据服务暂不可用，请稍后重试"}, status_code=503, headers=NO_STORE_HEADERS)
+
+    return JSONResponse(
+        {
+            "token": raw_token,
+            "has_mcp_token": True,
+            "mcp_write_enabled": bool(profile["mcp_write_enabled"]),
+            "mcp_endpoint": _mcp_public_url(),
+            "message": "已生成新的 MCP 访问令牌，仅展示这一次，请立即复制保存",
+        },
+        status_code=201,
+        headers=NO_STORE_HEADERS,
+    )
+
+
+async def revoke_mcp_token_endpoint(request: Request):
+    """撤销当前账号的个人 MCP Bearer Token，撤销后 MCP 端立即失效。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    try:
+        await run_in_threadpool(
+            revoke_mcp_token,
+            request.app.state.settings,
+            profile["id"],
+        )
+    except PermissionError:
+        request.session.clear()
+        return JSONResponse({"error": "账号已失效或已停用，请重新登录"}, status_code=401, headers=NO_STORE_HEADERS)
+    except PsycopgError:
+        return JSONResponse({"error": "凭据服务暂不可用，请稍后重试"}, status_code=503, headers=NO_STORE_HEADERS)
+
+    return Response(status_code=204, headers=NO_STORE_HEADERS)
+
+
+async def set_mcp_write_endpoint(request: Request):
+    """自助切换当前账号的 MCP 写入权限（只读 / 可读写），变更后 MCP 端即时生效。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "请求体必须是有效的JSON"}, status_code=400, headers=NO_STORE_HEADERS)
+
+    enabled = body.get("enabled") if isinstance(body, dict) else None
+    if type(enabled) is not bool:
+        return JSONResponse({"error": "enabled 必须是布尔值"}, status_code=400, headers=NO_STORE_HEADERS)
+
+    try:
+        updated = await run_in_threadpool(
+            set_mcp_write_enabled,
+            request.app.state.settings,
+            profile["id"],
+            enabled,
+        )
+    except PermissionError:
+        request.session.clear()
+        return JSONResponse({"error": "账号已失效或已停用，请重新登录"}, status_code=401, headers=NO_STORE_HEADERS)
+    except PsycopgError:
+        return JSONResponse({"error": "权限更新服务暂不可用，请稍后重试"}, status_code=503, headers=NO_STORE_HEADERS)
+
+    return JSONResponse(
+        {
+            "mcp_write_enabled": updated,
+            "message": "已开启 MCP 写入权限" if updated else "已切换为 MCP 只读模式",
+        },
+        status_code=200,
+        headers=NO_STORE_HEADERS,
+    )
+
+
+async def change_password_endpoint(request: Request):
+    """修改当前登录账号密码（需校验原密码，新密码遵循与注册相同的强度规则）。"""
+    if not origin_allowed(request):
+        return JSONResponse({"error": "请求来源不允许"}, status_code=403, headers=NO_STORE_HEADERS)
+
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+
+    try:
+        body = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "请求体必须是有效的JSON"}, status_code=400, headers=NO_STORE_HEADERS)
+
+    if (
+        not isinstance(body, dict)
+        or not isinstance(body.get("current_password"), str)
+        or not isinstance(body.get("new_password"), str)
+    ):
+        return JSONResponse({"error": "请提供当前密码和新密码"}, status_code=400, headers=NO_STORE_HEADERS)
+
+    try:
+        await run_in_threadpool(
+            change_password,
+            request.app.state.settings,
+            profile["id"],
+            body["current_password"],
+            body["new_password"],
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400, headers=NO_STORE_HEADERS)
+    except PermissionError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=401, headers=NO_STORE_HEADERS)
+    except PsycopgError:
+        return JSONResponse({"error": "密码更新服务暂不可用，请稍后重试"}, status_code=503, headers=NO_STORE_HEADERS)
+
+    return JSONResponse({"message": "密码已更新"}, status_code=200, headers=NO_STORE_HEADERS)
+
 
 async def login(request:Request):
     if not origin_allowed(request):
@@ -185,6 +609,15 @@ async def login(request:Request):
     ):
         return JSONResponse({"error": "请提供用户名和密码"}, status_code=400)
 
+    guard = request.app.state.login_guard
+    address = client_address(request)
+    if guard.is_blocked(address, body["login_name"]):
+        return JSONResponse(
+            {"error": "登录失败次数过多，请在 15 分钟后重试"},
+            status_code=429,
+            headers={"Retry-After": str(guard.WINDOW_SECONDS)},
+        )
+
     try:
         user_id = await run_in_threadpool(
             authenticate_password,
@@ -193,8 +626,12 @@ async def login(request:Request):
             body["password"],
         )
     except PermissionError:
+        guard.record_failure(address, body["login_name"])
         return JSONResponse({"error": "用户名或密码错误"}, status_code=401)
+    except PsycopgError:
+        return JSONResponse({"error": "认证服务暂不可用"}, status_code=503)
 
+    guard.clear_account(address, body["login_name"])
     request.session.clear()
     request.session["user_id"] = str(user_id)
     return JSONResponse({"message": "登录成功"})
@@ -208,9 +645,10 @@ async def logout(request: Request):
 
 async def list_folders_endpoint(request: Request):
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     raw_parent_id = request.query_params.get("parent_id")
     try:
@@ -238,9 +676,10 @@ async def list_folders_endpoint(request: Request):
     })
 
 async def list_documents_endpoint(request: Request):
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     params = request.query_params
     scope = params.get("scope", "folder").strip().lower()
@@ -303,9 +742,10 @@ async def create_folder_endpoint(request: Request):
 
 
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     
     try:
         body = await request.json()
@@ -361,9 +801,10 @@ async def rename_folder_endpoint(request: Request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         body = await request.json()
@@ -399,9 +840,10 @@ async def upload_bytes_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     async with request.form(max_files=1,max_fields=1) as form:
         file = form.get("file")
@@ -455,9 +897,10 @@ async def upload_bytes_endpoint(request: Request):
     )
 
 async def get_document_endpoint(request: Request):
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         document_id = UUID(request.path_params["document_id"])
@@ -484,11 +927,55 @@ async def get_document_endpoint(request: Request):
         "updated_at": document_data["updated_at"].isoformat(),
     })
 
+async def edit_document_endpoint(request: Request):
+    def fail(status, message):
+        return JSONResponse({"error": message}, status_code=status, headers=NO_STORE_HEADERS)
+
+    if not origin_allowed(request):
+        return fail(403, "请求来源不允许")
+    profile, error = await require_active_user(request, headers=NO_STORE_HEADERS)
+    if error is not None:
+        return error
+    try:
+        document_id = UUID(request.path_params["document_id"])
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {"base_version_id", "content"}:
+            raise ValueError
+        if not isinstance(body["content"], str) or not isinstance(body["base_version_id"], str):
+            raise ValueError
+        base_id = UUID(body["base_version_id"])
+    except (ValueError, RecursionError):
+        return fail(400, "请提供有效的资料编号、基准版本和正文。")
+
+    try:
+        result = await run_in_threadpool(edit_document, request.app.state.settings,
+                                         profile["id"], document_id, base_id, body["content"])
+    except DocumentNotFoundError:
+        return fail(404, "找不到这份资料。")
+    except EditConflictError:
+        return fail(409, "已有更新版本。请先复制草稿，再打开最新原文核对修改。")
+    except EditTooLargeError:
+        return fail(413, "正文不能超过 10 MiB。")
+    except UnicodeEncodeError:
+        return fail(400, "正文必须是有效的 UTF-8 文本。")
+    except UnsupportedDocumentContentError:
+        return fail(415, "仅支持编辑 UTF-8 TXT 和 Markdown 原文。")
+    except DocumentContentUnavailableError:
+        return fail(503, "原文缺失或损坏，无法保存。")
+    except (PsycopgError, OSError, ValueError):
+        return fail(503, "无法确认保存结果，请先核对版本历史。")
+    return JSONResponse({
+        "document_id": str(document_id), "version_id": str(result.version_id),
+        "version_no": result.version_no, "created_version": result.created_version,
+    }, status_code=201 if result.created_version else 200, headers=NO_STORE_HEADERS)
+
+
 async def read_document_version_content_endpoint(request: Request):
     headers = {"Cache-Control": "private, no-store"}
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401, headers=headers)
+    profile, auth_error = await require_active_user(request, headers=headers)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     try:
         document_id = UUID(request.path_params["document_id"])
         version_id = UUID(request.path_params["version_id"])
@@ -510,9 +997,10 @@ async def read_document_version_content_endpoint(request: Request):
 
 async def list_document_versions_endpoint(request: Request):
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         document_id = UUID(request.path_params["document_id"])
@@ -560,9 +1048,10 @@ async def rename_document_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         document_id = UUID(request.path_params["document_id"])
@@ -596,9 +1085,10 @@ async def set_document_tags_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         document_id = UUID(request.path_params["document_id"])
@@ -634,9 +1124,10 @@ async def move_document_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         document_id = UUID(request.path_params["document_id"])
@@ -681,9 +1172,10 @@ async def upload_bytes_with_document_id_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         document_id = UUID(request.path_params["document_id"])
@@ -738,9 +1230,10 @@ async def soft_delete_document_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         document_id = UUID(request.path_params["document_id"])
@@ -766,9 +1259,10 @@ async def list_deleted_documents_endpoint(request: Request):
     # if request.headers.get("origin") != request.app.state.web_origin:
     #     return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     
     params = request.query_params
     try:
@@ -808,9 +1302,10 @@ async def restore_document_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         document_id = UUID(request.path_params["document_id"])
@@ -838,9 +1333,10 @@ async def move_folder_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
 
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
 
     try:
         folder_id = UUID(request.path_params["folder_id"])
@@ -886,9 +1382,10 @@ async def move_folder_endpoint(request: Request):
 async def soft_delete_folder_tree_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     try:
         folder_id = UUID(request.path_params["folder_id"])
     except ValueError:
@@ -905,9 +1402,10 @@ async def soft_delete_folder_tree_endpoint(request: Request):
     return Response(status_code=204)
 
 async def list_deleted_folders_endpoint(request: Request):
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     try:
         limit = int(request.query_params.get("limit", 50))
         offset = int(request.query_params.get("offset", 0))
@@ -931,9 +1429,10 @@ async def list_deleted_folders_endpoint(request: Request):
 async def restore_folder_tree_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     try:
         folder_id = UUID(request.path_params["folder_id"])
     except ValueError:
@@ -954,9 +1453,10 @@ async def restore_folder_tree_endpoint(request: Request):
 async def process_version_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     try:
         version_id = UUID(request.path_params["version_id"])
     except ValueError:
@@ -978,9 +1478,10 @@ async def process_version_endpoint(request: Request):
 async def list_version_processing_runs_endpoint(request: Request):
     # if request.headers.get("origin") != request.app.state.web_origin:
     #     return JSONResponse({"error": "请求来源不允许"}, status_code=403)
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     try:
         version_id = UUID(request.path_params["version_id"])
     except ValueError:
@@ -1023,9 +1524,10 @@ async def list_version_processing_runs_endpoint(request: Request):
 async def search_knowledge_endpoint(request: Request):
     if not origin_allowed(request):
         return JSONResponse({"error": "请求来源不允许"}, status_code=403)
-    user_id = request.session.get("user_id")
-    if not user_id:
-        return JSONResponse({"error": "未登录"}, status_code=401)
+    profile, auth_error = await require_active_user(request)
+    if auth_error is not None:
+        return auth_error
+    user_id = str(profile["id"])
     try:
         body = await request.json()
     except ValueError:

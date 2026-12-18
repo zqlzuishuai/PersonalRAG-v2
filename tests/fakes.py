@@ -70,7 +70,7 @@ class Connection:
                 return Result()
             if sql.startswith("select raw_sha256"):
                 return Result((latest["raw_sha256"],))
-            return Result(tuple(latest[k] for k in ("id", "version_no", "raw_sha256", "storage_key")))
+            return Result(tuple(latest[k] for k in ("id", "version_no", "raw_sha256", "storage_key", "media_type", "byte_size")))
         if sql.startswith("insert into"):
             match = re.search(r"insert into rag\.(\w+)\s*\(([^)]+)\)", sql)
             table, columns = match.groups()

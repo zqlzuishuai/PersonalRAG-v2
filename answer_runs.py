@@ -6,8 +6,12 @@ from psycopg.types.json import Jsonb
 
 from answering import AISearchResult, validate_citations
 from config import Settings
-from conversations import save_user_message_with_conn
+from conversations import ChatNotFound, save_user_message_with_conn
 from db import user_transaction
+
+
+class AnswerConflict(ValueError):
+    """A request key was reused or this conversation already has an active run."""
 
 
 def start_answer_run(
@@ -69,7 +73,7 @@ def start_answer_run(
                 return row[0]
             else:
                 # 如果已有任务但与当前会话或问题消息不匹配，则抛出异常
-                raise ValueError("已有任务正在运行，且与当前会话或问题消息不匹配")
+                raise AnswerConflict("请求编号与会话不匹配")
         else:
                 
             # 插入开始回答记录
@@ -157,7 +161,7 @@ def start_answer_run_with_conn(
             return row[0]
         else:
             # 如果已有任务但与当前会话或问题消息不匹配，则抛出异常
-            raise ValueError("已有任务正在运行，且与当前会话或问题消息不匹配")
+            raise AnswerConflict("请求编号与会话不匹配")
     else:
             
         # 插入开始回答记录
@@ -408,13 +412,13 @@ def perpare_answer_run(
             (conversation_id,user_id),
         ).fetchone()
         if row is None:
-            raise ValueError("会话不存在、已删除或不属于当前用户")
+            raise ChatNotFound("会话不存在")
 
     # 3.查询是否已有运行记录
         row=conn.execute(
             """
             SELECT 
-                m.content = %s , 
+                m.content = %s AND a.conversation_id = %s,
                 a.id , 
                 a.question_message_id , 
                 a.answer_message_id ,
@@ -424,9 +428,8 @@ def perpare_answer_run(
                 ON a.question_message_id = m.id
             WHERE a.user_id = %s 
                 AND a.client_request_id = %s
-                AND a.conversation_id = %s
             """,
-            (query, user_id, client_request_id, conversation_id)
+            (query, conversation_id, user_id, client_request_id)
         ).fetchone()
         if row and row[0]:
             # 如果任务相同，返回已有任务
@@ -440,7 +443,7 @@ def perpare_answer_run(
             return returning
         elif row and not row[0]:
             # 如果任务不同，抛出异常
-            raise ValueError("同一个请求编号被用于不同问题")
+            raise AnswerConflict("同一个请求编号被用于不同问题")
 
     # 4.已确认任务是新任务，检查会话是否有running任务
         row=conn.execute(
@@ -454,7 +457,7 @@ def perpare_answer_run(
             (user_id, conversation_id)
         ).fetchone()
         if row:
-            raise ValueError("当前会话已有正在运行的任务，请等待其完成或取消")
+            raise AnswerConflict("当前会话已有正在运行的任务")
     # 5.已确认当前会话没有运行中任务，创建任务
         question_message_id=save_user_message_with_conn(conn,settings,user_id,conversation_id,query)
         run_id=start_answer_run_with_conn(conn,settings,user_id,conversation_id,question_message_id=question_message_id,client_request_id=client_request_id)

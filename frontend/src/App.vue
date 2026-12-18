@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, provide, onMounted, onUnmounted } from 'vue'
+import { computed, ref, provide, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import RhineMark from './components/rhine/RhineMark.vue'
 import RhineClock from './components/rhine/RhineClock.vue'
@@ -8,6 +8,13 @@ import LoginView from './views/LoginViews.vue'
 import RegisterView from './views/RegisterView.vue'
 import { archiveTransition } from './components/rhine/archiveTransition.js'
 import { workspaceUserId } from './router'
+import {
+  accountProfile,
+  clearAccountProfile,
+  loadAccountProfile,
+  profileDisplayName,
+  profileInitial,
+} from './data/accountProfile.js'
 const sourceBuild = new URL(import.meta.url).pathname.split('/').at(-1).replace(/\.js$/, '')
 const sourceDownloadUrl = import.meta.env.DEV ? '/assets/source/personalrag-frontend-source.zip' : '/assets/source/personalrag-frontend-source-'+sourceBuild+'.zip'
 const route = useRoute()
@@ -17,17 +24,40 @@ const isRegistration = computed(() => route.path === '/register')
 const navigation = [
   { path: '/library', label: '我的资料', code: 'ARCHIVE', icon: 'folder' },
   { path: '/search', label: '正文检索', code: 'RETRIEVAL', icon: 'search' },
+  { path: '/chat', label: '知识问答', code: 'ASK', icon: 'spark' },
   { path: '/trash', label: '回收站', code: 'RECOVERY', icon: 'trash' },
 ]
-const current = computed(() => navigation.find(item => route.path.startsWith(item.path)) || navigation[0])
+// 顶部面包屑当前项：点击左下角账号入口进入 /account 时单独显示「个人中心」
+const current = computed(() => {
+  if (route.path === '/account') return { path: '/account', label: '个人中心', code: 'ACCESS', icon: 'key' }
+  return navigation.find(item => route.path.startsWith(item.path)) || navigation[0]
+})
 const loggingOut = ref(false)
 const logoutError = ref('')
 const railCollapsed = ref(false)
 const compactLayout = ref(false)
+const sidebarName = computed(() => profileDisplayName(accountProfile.value))
+const sidebarInitial = computed(() => profileInitial(accountProfile.value))
+const sidebarAvatarUrl = computed(() => accountProfile.value?.avatar_url || '')
 let layoutQuery
 const updateLayout = () => { compactLayout.value = layoutQuery.matches }
 onMounted(() => { layoutQuery = window.matchMedia('(max-width:760px)'); updateLayout(); layoutQuery.addEventListener('change', updateLayout) })
 onUnmounted(() => { layoutQuery?.removeEventListener('change', updateLayout) })
+
+// 登录进入工作区或切换账号后，自动同步加载当前用户的昵称与头像。
+watch(
+  [workspaceUserId, isLogin, isRegistration],
+  ([uid, loginPage, registerPage]) => {
+    if (loginPage || registerPage || !uid) {
+      clearAccountProfile()
+      return
+    }
+    const changed = accountProfile.value && accountProfile.value.user_id !== uid
+    if (changed) clearAccountProfile()
+    loadAccountProfile().catch(() => {})
+  },
+  { immediate: true },
+)
 provide('workspaceFoldersInline', computed(() => railCollapsed.value || compactLayout.value))
 provide('workspaceCompactLayout', compactLayout)
 async function logout() {
@@ -37,6 +67,7 @@ async function logout() {
   try {
     const response = await fetch('/api/auth/logout', { method: 'POST' })
     if (!response.ok && response.status !== 401) throw new Error()
+    clearAccountProfile()
     await router.replace('/login')
   } catch {
     logoutError.value = '退出失败，请重试。'
@@ -64,7 +95,22 @@ async function logout() {
         </RouterLink>
       </nav>
       <div id="workspace-folders"></div>
-      <div class="rail-session"><span class="user-avatar"><AppIcon name="user" :size="18"/></span><span>个人工作区<small>个人账号</small></span></div>
+      <RouterLink
+        to="/account"
+        class="rail-session"
+        :class="{ active: route.path === '/account' }"
+        :aria-current="route.path === '/account' ? 'page' : undefined"
+        :aria-label="`${sidebarName} · 个人中心`"
+        :title="`${sidebarName} · 个人中心`"
+      >
+        <span class="user-avatar">
+          <img v-if="sidebarAvatarUrl" :src="sidebarAvatarUrl" alt="" />
+          <span v-else-if="sidebarInitial" class="user-avatar-initial" aria-hidden="true">{{ sidebarInitial }}</span>
+          <AppIcon v-else name="user" :size="18"/>
+        </span>
+        <span class="rail-session-meta">{{ sidebarName }}</span>
+        <AppIcon class="rail-session-arrow" name="chevron" :size="15"/>
+      </RouterLink>
       <button class="logout quiet-button" type="button" aria-label="退出登录" title="退出登录" :disabled="loggingOut" @click="logout">
         <AppIcon name="logout" :size="16"/><span>{{ loggingOut ? '正在退出…' : '退出登录' }}</span>
       </button>

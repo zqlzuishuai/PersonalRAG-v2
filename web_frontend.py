@@ -26,7 +26,7 @@ def add_frontend_routes(app, dist: Path) -> None:
         return FileResponse(dist / "favicon.ico")
 
     app.router.routes.append(Mount("/assets", StaticFiles(directory=dist / "assets")))
-    for path in ("/", "/login", "/register", "/library", "/search", "/trash", "/documents/{document_id:uuid}"):
+    for path in ("/", "/login", "/register", "/account", "/chat", "/library", "/search", "/trash", "/documents/{document_id:uuid}"):
         app.router.routes.append(Route(path, page, methods=["GET"]))
     if (dist / "favicon.ico").is_file():
         app.router.routes.append(Route("/favicon.ico", favicon, methods=["GET"]))

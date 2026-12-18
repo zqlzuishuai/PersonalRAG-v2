@@ -9,8 +9,12 @@
 | `00_create_database.sql` | 创建独立新版数据库、owner/app/auth 角色及连接权限 |
 | `01_schema.sql` | 一次性创建十张表、索引、复合外键、RLS、触发器和检索视图 |
 | `03_verify.sql` | 事务内测试结构和关键行为，最后回滚所有测试数据 |
+| `04_folder_trash.sql` | 目录回收站 |
+| `05_web_registration.sql` | Web 注册所需的用户字段写入权限 |
 | `06_mcp_write_permissions.sql` | 为 MCP 账号增加默认关闭的写入权限 |
 | `07_mcp_access_identities.sql` | 创建邀请制 MCP 所需的 Cloudflare 身份映射表，并授予认证角色查询权限 |
+| `08_mcp_write_self_toggle.sql` | 允许应用角色更新本人 MCP 写权限，依赖 06 |
+| `09_user_profile.sql` | 昵称和头像相对路径字段及相应权限 |
 | `PLAN.md` | 本次交付范围与验证步骤 |
 | `validation.json` | 本机独立临时数据库的验证结果；不代表云端已安装或压测通过 |
 
@@ -41,12 +45,18 @@ sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 
 - `00` 不修改旧数据库的表、角色或密码；新角色名称均为 `personalrag_v2_*`。
 - 创建完结构后还没有业务用户和原文数据，这是预期结果。
 
-启用邀请制 MCP 前，应用尚未执行的增量迁移。新库需要以下两项：
+当前 Web 工作区需核对 04、05、06、08、09。当前 MCP 服务使用个人 Bearer，07 是 Cloudflare 身份映射方案，不是个人令牌的前置条件。下面列出增量脚本，在确认目标库并备份后仅执行尚未应用的项：
 
 ```bash
+sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 04_folder_trash.sql
+sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 05_web_registration.sql
 sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 06_mcp_write_permissions.sql
 sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 07_mcp_access_identities.sql
+sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 08_mcp_write_self_toggle.sql
+sudo -u postgres /usr/pgsql-18/bin/psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f 09_user_profile.sql
 ```
+
+迁移后由库管理员执行 `psql -X -v ON_ERROR_STOP=1 -d personalrag_v2 -f verify_account.sql`。这项只读检查核对账号字段权限、默认只读与 RLS 开关，不能替代两个用户的操作验证。不要重复执行一次性脚本 06。
 
 `07` 不创建邀请映射，已存在的映射会保留。由数据库管理员维护 Cloudflare `issuer`、`subject` 与本地 `rag.users.id` 的绑定。
 

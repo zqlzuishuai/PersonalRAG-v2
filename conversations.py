@@ -1,8 +1,14 @@
 from uuid import UUID
 
 # from answering import create_chat_model
+from psycopg.rows import dict_row
+
 from config import Settings
 from db import user_transaction
+
+
+class ChatNotFound(ValueError):
+    """The requested conversation or answer is not visible to this user."""
 
 
 def create_conversation(settings: Settings, user_id: UUID, title:str)-> UUID:
@@ -111,3 +117,31 @@ if __name__ == "__main__":
 
     print("第一条消息 ID：", first_id)
     print("第二条消息 ID：", second_id)
+
+def list_conversations(settings: Settings, user_id: UUID) -> list[dict]:
+    with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        return cur.execute(
+            '''SELECT id AS conversation_id, title, updated_at
+               FROM rag.conversations
+               WHERE user_id = %s AND deleted_at IS NULL
+               ORDER BY updated_at DESC, id DESC LIMIT 50''',
+            (user_id,),
+        ).fetchall()
+
+
+def list_messages(settings: Settings, user_id: UUID, conversation_id: UUID) -> list[dict]:
+    # LEFT JOIN keeps an existing but empty conversation distinct from a missing one.
+    with user_transaction(settings, user_id) as conn, conn.cursor(row_factory=dict_row) as cur:
+        rows = cur.execute(
+            '''SELECT m.id, m.role, m.content, m.sequence, a.id AS run_id, a.status
+               FROM rag.conversations c
+               LEFT JOIN rag.messages m ON m.conversation_id=c.id AND m.user_id=c.user_id
+               LEFT JOIN rag.answer_runs a ON a.user_id=c.user_id AND a.conversation_id=c.id
+                 AND a.question_message_id=m.id
+               WHERE c.id=%s AND c.user_id=%s AND c.deleted_at IS NULL
+               ORDER BY m.sequence DESC LIMIT 100''',
+            (conversation_id, user_id),
+        ).fetchall()
+    if not rows:
+        raise ChatNotFound("会话不存在")
+    return [row for row in reversed(rows) if row["id"] is not None]

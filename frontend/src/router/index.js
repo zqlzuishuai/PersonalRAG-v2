@@ -2,9 +2,9 @@ import { shallowRef } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import LoginView from '../views/LoginViews.vue'
 import RegisterView from '../views/RegisterView.vue'
+import AccountView from '../views/AccountView.vue'
 import LibraryView from '../views/LibraryView.vue'
 
-import DocumentView from '../views/DocumentView.vue'
 import TrashView from '../views/TrashView.vue'
 import SearchView from '../views/SearchView.vue'
 
@@ -38,10 +38,12 @@ const router = createRouter({
     {path:'/',redirect:'/login'},
     {path:'/login',component:LoginView},
     {path:'/register',component:RegisterView},
+    { path: '/account', component: AccountView, beforeEnter: requireSession },
     { path: '/library', component: LibraryView, beforeEnter: requireSession },
     { path: '/search', component: SearchView, beforeEnter: requireSession },
+    { path: '/chat', component: () => import('../views/ChatView.vue'), beforeEnter: requireSession },
     { path: '/trash', component: TrashView, beforeEnter: requireSession },
-    { path: '/documents/:documentId', name: 'document', component: DocumentView, beforeEnter: requireSession },
+    { path: '/documents/:documentId', name: 'document', component: () => import('../views/DocumentView.vue'), beforeEnter: requireSession },
   ],
 })
 

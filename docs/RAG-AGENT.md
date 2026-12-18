@@ -2,7 +2,7 @@
 
 ## 现状与目标
 
-固定 RAG 是首版网页问答路径；MCP 向外部客户提供两个只读知识工具，Agent 可经 MCP 按需搜索或补查。Web 和 MCP 共享数据层；Web 固定回答直接调用业务函数，不把 MCP 当作内部代理。当前按[产品计划](PRODUCT.md)完成 Web 问答、原文编辑、MCP 联调。Agent 学习和对照实验随后继续。
+固定 RAG 是首版网页问答路径；MCP 除两个只读知识工具外，还提供资料管理工具，写操作需要账号开启写权限，Agent 可经 MCP 按需搜索或补查。Web 和 MCP 共享数据层；Web 固定回答直接调用业务函数，不把 MCP 当作内部代理。当前按[产品计划](PRODUCT.md)完成 Web 问答、原文编辑、MCP 联调。Agent 学习和对照实验随后继续。
 
 锁文件记录 LangChain 1.4.7、langchain-core 1.7.0、LangGraph 1.2.16。`create_agent` 使用 LangGraph 运行图；当前已有内存检查点和流式事件，不需要为了演示另写 `StateGraph`。
 
@@ -10,7 +10,7 @@
 
 | 环节 | 入口与语义 |
 | --- | --- |
-| 原文件与版本 | [documents.py](../documents.py) 的 `upload_bytes` 写不可变原文快照、登记版本，最后更新 `latest_version_id`。原文件存储和数据库提交各有边界；按哈希复用最新版本时也会检查文件完整性。历史原文只读，在线编辑会新增文件版本（待实现）。 |
+| 原文件与版本 | [documents.py](../documents.py) 的 `upload_bytes` 写不可变原文快照、登记版本，最后更新 `latest_version_id`。原文件存储和数据库提交各有边界；按哈希复用最新版本时也会检查文件完整性。历史原文只读，在线编辑只在正文变化时新增版本；发布仍须手动处理成功。 |
 | 处理与发布 | [processing.py](../processing.py) 的 `process_version` 创建或复用任务；先校验原文，解析、切块、向量化，成功后写片段，并确认仍是最新版本才更新 `active_run_id`。处理未结束或失败时继续使用旧的已发布版本。同步任务的超时、提交不确定和人工恢复约定见[项目 README](../README.md)。 |
 | 召回与重排 | [retrieval.py](../retrieval.py) 的 `hybrid_recall` 在 `rag.searchable_chunks` 上结合向量与 BM25 排名，用 RRF 融合；[rerank.py](../rerank.py) 随后按问题和片段做重排。Web 搜索和 MCP 使用 [knowledge_service.py](../knowledge_service.py) 的 `search_knowledge`；重排后再次核对片段仍可见。BM25 及数据库初始化见[数据库说明](../init_sql/README.md)和[BM25 配置](../init_sql/BM25.md)。 |
 | 固定问答 | [answering.py](../answering.py) 的 `generate_system_message` 直接跑混合召回和重排，向模型发送当前问题及资料，返回回答和来源。`[n]` 映射到 `sources[n-1].chunk`；编号范围通过不证明语义上能支持结论。它不读取先前会话内容。 |

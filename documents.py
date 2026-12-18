@@ -30,6 +30,21 @@ class UploadResult:
     created_document: bool
     created_version: bool
 
+MAX_TEXT_BYTES = 10 * 1024 * 1024
+
+
+class DocumentNotFoundError(ValueError):
+    """The document is not visible to this user."""
+
+
+class EditConflictError(Exception):
+    """The submitted text is based on an outdated version."""
+
+
+class EditTooLargeError(Exception):
+    """UTF-8 content exceeds the upload limit."""
+
+
 class FolderNotFoundError(ValueError):
     """指定的文件夹不存在或不属于当前用户。"""
 
@@ -151,16 +166,29 @@ def upload_bytes(
         raise TypeError("content必须是字节类型")
 
 
-    file_hash = compute_file_hash(content)
-    root = settings.raw_storage_dir.resolve()
-    # 资料 ID 决定版本归属；同名文件不会自动归为同一资料。
-    created_document = document_id is None
-    document_id = uuid4() if created_document else UUID(str(document_id))
-    # MIME 类型供后续解析器选择处理方式；未知扩展名使用二进制类型。
     media_type = {".txt": "text/plain", ".md": "text/markdown", ".json": "application/json"}.get(
         Path(file_name).suffix.lower(), mimetypes.guess_type(file_name)[0] or "application/octet-stream"
     )
+    return _save_version(settings, user_id, content, document_id, folder_id, file_name, media_type)
 
+
+def edit_document(settings: Settings, user_id: UUID, document_id: UUID,
+                  base_version_id: UUID, content: str) -> UploadResult:
+    """保存基于指定版本的 UTF-8 正文，不触发处理或发布。"""
+    if not isinstance(base_version_id, UUID) or not isinstance(document_id, UUID):
+        raise ValueError("编辑必须指定资料和基准版本")
+    data = content.encode("utf-8")
+    if len(data) > MAX_TEXT_BYTES:
+        raise EditTooLargeError()
+    return _save_version(settings, user_id, data, document_id, base_version_id=base_version_id)
+
+
+def _save_version(settings, user_id, content, document_id, folder_id=None,
+                  file_name=None, media_type=None, *, base_version_id=None) -> UploadResult:
+    file_hash = compute_file_hash(content)
+    root = settings.raw_storage_dir.resolve()
+    created_document = document_id is None
+    document_id = uuid4() if created_document else UUID(str(document_id))
 
     # 事务内绑定当前用户供 RLS 使用；离开 with 时提交，发生异常则回滚。
     # 文件系统不参与数据库事务，所以仍需在失败路径中单独处理文件。
@@ -200,14 +228,26 @@ def upload_bytes(
                 (document_id, user_id),
             ).fetchone()
             if document is None:
-                raise ValueError("文档不存在、已删除或不属于当前用户")
-            # 元组顺序：(版本 ID, 版本号, 原文哈希, 相对存储路径)。
+                raise DocumentNotFoundError("文档不存在、已删除或不属于当前用户")
+            # 元组顺序：(版本 ID, 版本号, 原文哈希, 相对存储路径, 类型, 字节数)。
             # 按版本号取最新记录，也允许已有资料暂时没有任何版本。
             latest = conn.execute(
-                "SELECT id, version_no, raw_sha256, storage_key FROM rag.document_versions "
+                "SELECT id, version_no, raw_sha256, storage_key, media_type, byte_size FROM rag.document_versions "
                 "WHERE document_id = %s AND user_id = %s ORDER BY version_no DESC LIMIT 1",
                 (document_id, user_id),
             ).fetchone()
+
+        # 检查和后续写入持有同一把资料行锁，避免两个标签页相互覆盖。
+        if base_version_id is not None:
+            if not latest or document[1] != base_version_id or latest[0] != base_version_id:
+                raise EditConflictError()
+            media_type = latest[4]
+            if media_type not in {"text/plain", "text/markdown"}:
+                raise UnsupportedDocumentContentError()
+            file_name = "original.md" if media_type == "text/markdown" else "original.txt"
+            _read_text(root, latest[3], latest[5], latest[2])
+            if latest[2] == file_hash:
+                return UploadResult(document_id, latest[0], latest[1], latest[3], False, False)
 
         if latest and latest[2] == file_hash:
             # 哈希相同还要检查实际原文；数据库有记录不代表磁盘文件仍然完整。
@@ -715,19 +755,25 @@ def read_document_version_content(
     media_type = version["media_type"]
     if media_type not in {"text/plain", "text/markdown", "application/json"}:
         raise UnsupportedDocumentContentError()
+    content = _read_text(settings.raw_storage_dir.resolve(), version["storage_key"],
+                         version["byte_size"], version["raw_sha256"])
+    return {"content": content, "version_no": version["version_no"], "media_type": media_type}
+
+
+def _read_text(root: Path, key: str, size: int, digest: str) -> str:
     try:
-        path = storage_path(settings.raw_storage_dir.resolve(), version["storage_key"])
+        path = storage_path(root, key)
         with path.open("rb") as source:
-            original = source.read(version["byte_size"] + 1)
+            original = source.read(size + 1)
     except (OSError, ValueError, RuntimeError) as error:
         raise DocumentContentUnavailableError() from error
-    if len(original) != version["byte_size"] or compute_file_hash(original) != version["raw_sha256"]:
+    if len(original) != size or compute_file_hash(original) != digest:
         raise DocumentContentUnavailableError()
     try:
-        content = original.decode("utf-8")
+        return original.decode("utf-8")
     except UnicodeDecodeError as error:
         raise UnsupportedDocumentContentError() from error
-    return {"content": content, "version_no": version["version_no"], "media_type": media_type}
+
 
 
 def list_document_versions(

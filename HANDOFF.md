@@ -2,9 +2,23 @@
 
 本文保留部署拓扑、发布过程及历史验证。当前开发目标和分阶段验收以[产品交付文档](docs/PRODUCT.md)为准；前端实现见[前端维护](docs/FRONTEND.md)。下文的上线验证是各次发布记录，不代表当前线上刚完成复测。
 
-更新日期 2026-11-09，时区 Asia/Hong_Kong。
+更新日期 2026-12-17，时区 Asia/Hong_Kong。
 
-## 2026-11-09 加载占位与目录重复请求已修复并上线（最新）
+## 2026-12-17 前端发布（最新）
+
+- frontend-20261217-211830，构建 index-D9JQQ5Nz.js。已上线 Markdown 原文阅读器，保留编辑与版本功能。仅更新静态文件，未重启服务。
+- 生产机31个文件一致，公网curl分次核对31个文件和健康检查通过，Chrome登录页正常。未登录实测或演练回退。 studio.hdr 首次超时，单独重试一致。Python urllib 返回 403，浏览器和 curl 正常。
+- 仅当前入口未再变更时回退：`/root/personalrag-v2/app/.venv/bin/python -B /root/personalrag-v2/releases/frontend-20261217-211830/release.py rollback`。
+
+## 2026-12-16 Web 发布
+
+- 19:34:07 +08:00 已发布 `web-20261216-193252`，入口 https://rag.191226269.xyz ，构建 `index-CyGzbKG1.js`。个人中心、问答、版本原文编辑已纳入构建。保留旧静态资源，未改 .env、依赖或数据库结构。只重启 Web，MCP 服务保持运行。
+- 31 个发布文件 SHA256 一致，公网 35 项通过；生产机事务回滚测试使用模拟身份和向量。未用真实登录账号或外部模型做线上端到端验证；未演练回退。 本地 Python 115 项、前端 27 项、生产机暂存区 19 项接口测试通过。公网覆盖 9 个页面、22 个资源（含源码和许可证）、健康检查及 3 个匿名接口拒绝。一个字体许可请求初次连接失败，重试后哈希一致。
+- [对应前端源码](https://rag.191226269.xyz/assets/source/personalrag-frontend-source-index-CyGzbKG1.zip)。服务器清单和测试记录：`/root/personalrag-v2/releases/web-20261216-193252/stage/manifest.json`、同一发布目录的 `preflight.log` 和 `edit-check.log`。
+- 上版构建 `index-2mABVu9i.js`。差量备份 `/root/personalrag-v2/releases/web-20261216-193252/before`，回退命令 `/root/personalrag-v2/app/.venv/bin/python -B /root/personalrag-v2/releases/web-20261216-193252/release.py rollback`。仅适用于本次发布后文件未被再次修改的情况；不回退用户数据。
+
+
+## 2026-11-09 加载占位与目录重复请求已修复并上线（历史发布）
 
 版本 `20261109-133233`，入口 https://rag.191226269.xyz/library 。
 

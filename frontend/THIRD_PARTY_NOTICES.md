@@ -53,3 +53,8 @@ Main library workspace controls use Naive UI 2.45.3 (MIT).
 Source: https://github.com/tusen-ai/naive-ui
 License: public/assets/licenses/naive-ui-MIT.txt.
 
+
+## Markdown reader
+
+- md-editor-v3 (MIT), https://github.com/imzbf/md-editor-v3 — public/assets/licenses/md-editor-v3-MIT.txt
+- DOMPurify (MPL-2.0), https://github.com/cure53/DOMPurify — public/assets/licenses/DOMPurify-MPL.txt. Unmodified source is available from the version pinned in package-lock.json.

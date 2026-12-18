@@ -18,14 +18,10 @@ class MCPWritePermissionsTests(unittest.IsolatedAsyncioTestCase):
         self.settings = SimpleNamespace(mcp_port=8000)
         token = current_user_id.set(self.user_id)
         self.addCleanup(current_user_id.reset, token)
-        with (
-            patch.object(
-                MCPServer, "streamable_http_app", autospec=True,
-                side_effect=MCPServer.streamable_http_app,
-            ) as streamable_http_app,
-            patch("mcp_server.CloudFlareTokenValidation"),
-            patch("mcp_server.required_env", return_value="test-config"),
-        ):
+        with patch.object(
+            MCPServer, "streamable_http_app", autospec=True,
+            side_effect=MCPServer.streamable_http_app,
+        ) as streamable_http_app:
             create_app(self.settings)
             self.mcp = streamable_http_app.call_args.args[0]
 
@@ -90,9 +86,6 @@ class MCPWritePermissionsTests(unittest.IsolatedAsyncioTestCase):
 
 class MCPHostTests(unittest.TestCase):
     def test_only_public_and_configured_loopback_hosts_are_accepted(self):
-        async def verify_user(_token):
-            return SimpleNamespace(sub="test-user")
-
         request = {
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -100,28 +93,41 @@ class MCPHostTests(unittest.TestCase):
         }
         cases = {"mcp.191226269.xyz": 200, "127.0.0.1:8000": 200,
                  "127.0.0.1:8002": 421, "other.example.test": 421}
+
+        def fake_authenticate(_settings, raw_token):
+            if raw_token == "prk_valid_user_token":
+                return UUID(int=1)
+            raise PermissionError("无效的访问令牌")
+
         with (
-            patch("mcp_server.CloudFlareTokenValidation") as validator,
-            patch("mcp_server.required_env", return_value="test-config"),
-            patch("auth_http.resolve_cloudflare_user_id", return_value=UUID(int=1)),
+            patch("auth_http.authenticate_token", side_effect=fake_authenticate),
             patch("mcp_server.user_can_write_mcp", return_value=False),
         ):
-            validator.return_value.verify_user = verify_user
             app = create_app(SimpleNamespace(mcp_port=8000))
             with TestClient(app) as client:
                 for host, expected in cases.items():
                     with self.subTest(host=host):
                         response = client.post("/mcp", headers={
                             "Host": host,
-                            "Cf-Access-Jwt-Assertion": "test-token",
+                            "Authorization": "Bearer prk_valid_user_token",
                             "Accept": "application/json, text/event-stream",
                         }, json=request)
                         self.assertEqual(response.status_code, expected, response.text)
 
                 public_headers = {"Host": "mcp.191226269.xyz",
                                   "Accept": "application/json, text/event-stream"}
-                self.assertEqual(client.post("/mcp", headers=public_headers, json=request).status_code, 401)
-                public_headers["Cf-Access-Jwt-Assertion"] = "test-token"
+                missing = client.post("/mcp", headers=public_headers, json=request)
+                self.assertEqual(missing.status_code, 401)
+                self.assertEqual(missing.headers.get("www-authenticate"), "Bearer")
+
+                invalid = client.post(
+                    "/mcp",
+                    headers={**public_headers, "Authorization": "Bearer prk_wrong"},
+                    json=request,
+                )
+                self.assertEqual(invalid.status_code, 401)
+
+                public_headers["Authorization"] = "Bearer prk_valid_user_token"
                 listing = client.post("/mcp", headers=public_headers, json={
                     "jsonrpc": "2.0", "id": 2, "method": "tools/list",
                 })
