@@ -45,9 +45,10 @@ class EndpointTests(unittest.TestCase):
         app.state.web_origin='https://example.test';app.state.settings=object();app.state.registration_guard=RegistrationGuard()
         return TestClient(app)
 
+    @patch('registration.turnstile_secret_key',return_value=None)
     @patch('registration.env_bool',return_value=True)
     @patch('registration.register_user',return_value=UUID('11111111-1111-4111-8111-111111111111'))
-    def test_origin_validation_duplicate_and_limit(self,create,enabled):
+    def test_origin_validation_duplicate_and_limit(self,create,enabled,_turnstile):
         from psycopg.errors import UniqueViolation
         body={'login_name':'Alice_1','password':'a-long-password'}
         with self.make_client() as client:

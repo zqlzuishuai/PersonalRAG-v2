@@ -2,11 +2,13 @@ import { shallowRef } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import LoginView from '../views/LoginViews.vue'
 import RegisterView from '../views/RegisterView.vue'
+import AccountView from '../views/AccountView.vue'
 import LibraryView from '../views/LibraryView.vue'
 
 import DocumentView from '../views/DocumentView.vue'
 import TrashView from '../views/TrashView.vue'
 import SearchView from '../views/SearchView.vue'
+import ProfileView from '../views/ProfileView.vue'
 
 export const workspaceUserId = shallowRef(null)
 
@@ -38,9 +40,11 @@ const router = createRouter({
     {path:'/',redirect:'/login'},
     {path:'/login',component:LoginView},
     {path:'/register',component:RegisterView},
+    { path: '/account', component: AccountView, beforeEnter: requireSession },
     { path: '/library', component: LibraryView, beforeEnter: requireSession },
     { path: '/search', component: SearchView, beforeEnter: requireSession },
     { path: '/trash', component: TrashView, beforeEnter: requireSession },
+    { path: '/profile', component: ProfileView, beforeEnter: requireSession },
     { path: '/documents/:documentId', name: 'document', component: DocumentView, beforeEnter: requireSession },
   ],
 })

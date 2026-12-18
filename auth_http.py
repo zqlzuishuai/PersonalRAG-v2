@@ -34,27 +34,34 @@ def get_current_user_id()->UUID:
 
 
 class BearerAuthMiddleware:
-    def __init__(self,app: ASGIApp, settings: Settings):
+    """MCP 个人 Bearer Token 鉴权中间件。
+
+    - 仅拦截 HTTP 请求，透传 ASGI lifespan 等非 HTTP 作用域；
+    - 通过只读认证连接校验 SHA-256 令牌哈希与 active 状态；
+    - 验证通过后把用户 UUID 绑定到 ContextVar，请求结束时无条件清理，避免串租户。
+    """
+
+    def __init__(self, app: ASGIApp, settings: Settings):
         self.app = app
-        self.settings= settings
+        self.settings = settings
 
     async def __call__(
-            self,
-            scope: Scope,
-            receive: Receive,
-            send: Send
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
     ) -> None:
         if scope["type"] != "http":
-            await self.app(scope,receive,send)
+            await self.app(scope, receive, send)
             return
 
-        request = Request(scope) 
-        authorization = request.headers.get("authorization","")
+        request = Request(scope)
+        authorization = request.headers.get("authorization", "")
 
         try:
             parts = authorization.split()
 
-            if len(parts) !=2 or parts[0].lower() != "bearer":
+            if len(parts) != 2 or parts[0].lower() != "bearer":
                 raise PermissionError("无效的访问令牌")
 
             raw_token = parts[1]
@@ -62,7 +69,7 @@ class BearerAuthMiddleware:
             user_id = await asyncio.to_thread(
                 authenticate_token,
                 self.settings,
-                raw_token
+                raw_token,
             )
 
         except PermissionError:
@@ -71,21 +78,21 @@ class BearerAuthMiddleware:
                 status_code=401,
                 headers={"WWW-Authenticate": "Bearer"},
             )
-            await response(scope,receive,send)
+            await response(scope, receive, send)
             return
 
         except PsycopgError:
             response = JSONResponse(
-                {"detail":"认证服务暂不可用"},
+                {"detail": "认证服务暂不可用"},
                 status_code=503,
             )
-            await response(scope,receive,send)
+            await response(scope, receive, send)
             return
 
         context_token = current_user_id.set(user_id)
 
         try:
-            await self.app(scope,receive,send)
+            await self.app(scope, receive, send)
         finally:
             current_user_id.reset(context_token)
 

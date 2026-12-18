@@ -63,6 +63,7 @@ async function submitLogin() {
     if(!response.ok)errorReplay.value++
     if (response.status === 401) error.value = '用户名或密码错误'
     else if (response.status === 403) error.value = '来源不被允许'
+    else if (response.status === 429) error.value = '登录失败次数过多，请稍后再试'
     else if (!response.ok) error.value = '登录失败，请稍后再试'
     else {
       password.value = ''

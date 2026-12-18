@@ -32,6 +32,12 @@ class FrontendStaticTests(unittest.TestCase):
                 patch("web_app.env_bool", side_effect=lambda key, default: key != "PERSONALRAG_WEB_DEBUG"),
                 patch("web_app.load_settings", return_value=object()),
                 patch("web_app.authenticate_password", return_value=user_id),
+                patch("web_app.get_active_user_profile", return_value={
+                    "id": user_id,
+                    "login_name": "alice",
+                    "mcp_write_enabled": False,
+                    "has_mcp_token": False,
+                }),
                 TestClient(create_app(), base_url=origin) as client,
             ):
                 homepage = client.get("/")
@@ -61,6 +67,9 @@ class FrontendStaticTests(unittest.TestCase):
                     self.assertIn(script.headers['content-type'].split(';')[0], ('text/javascript', 'application/javascript'))
                     self.assertEqual(client.get('/assets/rhine/sample.txt').text, 'fixture')
                     self.assertEqual(client.get('/login').status_code, 200)
+                    profile_page = client.get('/profile')
+                    self.assertEqual(profile_page.status_code, 200)
+                    self.assertIn('<div id="app"></div>', profile_page.text)
                     self.assertEqual(client.get('/api/unknown').status_code, 404)
         finally:
             if previous:

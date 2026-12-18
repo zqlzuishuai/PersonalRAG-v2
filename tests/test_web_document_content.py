@@ -34,6 +34,12 @@ class DocumentContentTests(unittest.TestCase):
         stack.enter_context(patch("web_app.load_settings", return_value=SimpleNamespace(raw_storage_dir=self.root)))
         stack.enter_context(patch("web_app.authenticate_password", side_effect=lambda _, name, password:
                                   self.user if name == "alice" else self.other))
+        stack.enter_context(patch("web_app.get_active_user_profile", side_effect=lambda _, uid: {
+            "id": UUID(str(uid)),
+            "login_name": "alice" if str(uid) == str(self.user) else "bob",
+            "mcp_write_enabled": False,
+            "has_mcp_token": False,
+        }))
         self.client = stack.enter_context(TestClient(create_app(), base_url=self.origin))
 
     def lookup(self, query, params):

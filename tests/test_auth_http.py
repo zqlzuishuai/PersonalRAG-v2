@@ -10,9 +10,42 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from auth_http import (
+    BearerAuthMiddleware,
     CloudflareUserBindingMiddleware,
     get_current_user_id,
 )
+
+
+class BearerAuthMiddlewareTests(unittest.TestCase):
+    def test_valid_bearer_sets_user_and_resets_context(self):
+        local_user_id = UUID("11111111-1111-4111-8111-111111111111")
+        settings = object()
+
+        async def endpoint(request):
+            return JSONResponse({"user_id": str(get_current_user_id())})
+
+        app = BearerAuthMiddleware(Starlette(routes=[Route("/", endpoint)]), settings)
+
+        def fake_auth(_settings, token):
+            if token == "prk_valid":
+                return local_user_id
+            raise PermissionError("无效的访问令牌")
+
+        with patch("auth_http.authenticate_token", side_effect=fake_auth):
+            with TestClient(app) as client:
+                ok = client.get("/", headers={"Authorization": "Bearer prk_valid"})
+                self.assertEqual(ok.status_code, 200)
+                self.assertEqual(ok.json(), {"user_id": str(local_user_id)})
+
+                missing = client.get("/")
+                self.assertEqual(missing.status_code, 401)
+                self.assertEqual(missing.headers.get("www-authenticate"), "Bearer")
+
+                wrong = client.get("/", headers={"Authorization": "Bearer prk_bad"})
+                self.assertEqual(wrong.status_code, 401)
+
+        with self.assertRaises(PermissionError):
+            get_current_user_id()
 
 
 class CloudflareUserBindingMiddlewareTests(unittest.TestCase):

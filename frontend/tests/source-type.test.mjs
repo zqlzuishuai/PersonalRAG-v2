@@ -433,3 +433,82 @@ test('LibraryView filters by source_type, shows active filter tag, resets, and d
     globalThis.document.querySelector = previousQuerySelector
   }
 })
+
+test('AccountView displays ingest endpoint, copy button, and unified external write copy', async () => {
+  const accountSrc = await readFile(new URL('../src/views/AccountView.vue', import.meta.url), 'utf8')
+  assert.match(accountSrc, /ingest_endpoint/)
+  assert.match(accountSrc, /外部同步|外部插件/)
+  assert.match(accountSrc, /\/api\/ingest\/\*/)
+
+  const previousFetch = globalThis.fetch
+  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const copiedTexts = []
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async (value) => {
+          copiedTexts.push(value)
+        },
+      },
+    },
+  })
+
+  const AccountView = await loadSfc('../src/views/AccountView.vue', 'account-ingest-test', () => ({
+    useRouter: () => ({ replace: async () => {} }),
+  }))
+
+  let currentAccountPayload = {
+    user_id: '11111111-1111-4111-8111-111111111111',
+    login_name: 'alice',
+    display_name: null,
+    has_avatar: false,
+    avatar_url: null,
+    has_mcp_token: true,
+    mcp_write_enabled: false,
+    mcp_endpoint: 'https://mcp.191226269.xyz/mcp',
+    ingest_endpoint: 'https://rag.191226269.xyz/api/ingest',
+  }
+
+  globalThis.fetch = async (url) => {
+    if (url === '/api/auth/account') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => currentAccountPayload,
+      }
+    }
+    return { ok: false, status: 404, json: async () => ({ error: 'not found' }) }
+  }
+
+  const root = node('root')
+  const app = renderer.createApp(AccountView)
+  app.mount(root)
+  await flush()
+
+  try {
+    const body = text(root)
+    assert.match(body, /外部同步接入地址/)
+    assert.match(body, /https:\/\/rag\.191226269\.xyz\/api\/ingest/)
+    assert.match(body, /prk_\.\.\./)
+    assert.match(body, /\/api\/ingest\/\*/)
+    assert.match(body, /外部插件同步/)
+
+    const copyIngestBtn = find(root, (n) => n.type === 'button' && text(n).includes('复制地址'))
+    assert.ok(copyIngestBtn, 'should render copy button for ingest_endpoint')
+    await copyIngestBtn.props.onClick()
+    await flush()
+
+    assert.deepEqual(copiedTexts, ['https://rag.191226269.xyz/api/ingest'])
+    assert.match(text(copyIngestBtn), /已复制地址/)
+  } finally {
+    app.unmount()
+    if (navigatorDescriptor) {
+      Object.defineProperty(globalThis, 'navigator', navigatorDescriptor)
+    } else {
+      delete globalThis.navigator
+    }
+    globalThis.fetch = previousFetch
+  }
+})

@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Annotated, Any
 from uuid import UUID
 
-from auth_jwks.cloudflare import CfaAuthMiddleware, CloudFlareTokenValidation
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -14,8 +13,8 @@ from pydantic import Field
 from starlette.types import ASGIApp
 
 from auth import user_can_write_mcp
-from auth_http import CloudflareUserBindingMiddleware, get_current_user_id
-from config import Settings, required_env
+from auth_http import BearerAuthMiddleware, get_current_user_id
+from config import Settings
 from documents import (
     get_document,
     list_deleted_documents,
@@ -38,6 +37,7 @@ from folder import (
     soft_delete_folder_tree,
 )
 from knowledge_service import fetch_knowledge, search_knowledge
+from profile_service import get_published_user_profile
 
 
 READ_ONLY_TOOLS = frozenset({
@@ -49,6 +49,7 @@ READ_ONLY_TOOLS = frozenset({
     "rag_list_deleted_documents",
     "rag_get_document",
     "rag_list_versions_document",
+    "rag_get_user_profile",
 })
 
 
@@ -496,6 +497,25 @@ def create_app(settings: Settings) -> ASGIApp:
             offset
         )
 
+    @mcp.tool()
+    async def rag_get_user_profile() -> dict[str, Any]:
+        """获取当前用户的正式个人画像（仅返回已生效画像与更新时间）
+
+        Returns:
+            dict: 包含 profile_data 与 updated_at 的只读个人画像
+        """
+        user_id = get_current_user_id()
+        result = await asyncio.to_thread(
+            get_published_user_profile,
+            settings,
+            user_id,
+        )
+        updated_at = result.get("updated_at")
+        return {
+            "profile_data": dict(result.get("profile_data") or {}),
+            "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else updated_at,
+        }
+
 
     http_app = mcp.streamable_http_app(
         stateless_http=True,
@@ -505,20 +525,9 @@ def create_app(settings: Settings) -> ASGIApp:
             allowed_hosts=["mcp.191226269.xyz", f"127.0.0.1:{settings.mcp_port}"],
         ),
     )
-    cfa=CloudFlareTokenValidation(
-        aud=required_env("PERSONALRAG_CFA_AUD"),
-        team=required_env("PERSONALRAG_CFA_TEAM_DOMAIN"),
-    )
-    http_app.add_middleware(
-        CloudflareUserBindingMiddleware,
-        settings=settings,
-        issuer=cfa.issuer
-    )
-    http_app.add_middleware(
-        CfaAuthMiddleware,
-        verify_token=cfa.verify_user
-    )
-    return http_app
+    # 统一使用个人 Bearer Token 鉴权，与 Web 注册/凭据管理共享同一张 rag.users 表：
+    # 新注册用户在 Web 签发 Token 后即可接入 MCP；轮换、撤销或禁用账号时两端同步生效。
+    return BearerAuthMiddleware(http_app, settings)
 
 def main():
     import uvicorn
