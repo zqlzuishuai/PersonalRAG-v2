@@ -1453,6 +1453,82 @@ class ProfileServiceTests(unittest.TestCase):
         self.assertEqual(runs[0]["status"], "failed")
         self.assertNotIn("secret-key", runs[0]["error_summary"])
 
+    def test_langchain_structured_output_and_validation_retry_loop(self):
+        self._ingest_doc(
+            source_type="conversation",
+            source_key="dsh:schema-retry-1",
+            title="结构化输出校验闭环测试",
+            content="## Turn 1\n我日常使用 RTX 4090 和 PostgreSQL 18 开发 Python 后端。",
+            metadata={"provider": "dsh"},
+        )
+
+        bound_calls: list[dict] = []
+        invocations: list[list] = []
+
+        class StructuredChatModel:
+            model_name = "deepseek-chat"
+
+            def with_structured_output(self, schema_cls, *, method=None, include_raw=False):
+                bound_calls.append({"schema": schema_cls, "method": method, "include_raw": include_raw})
+
+                class _Runner:
+                    def invoke(self, messages):
+                        invocations.append(list(messages))
+                        if len(invocations) == 1:
+                            # 第 1 次：模拟 hardware 给成错误类型导致 LangChain parsing_error
+                            bad_json = json.dumps(
+                                {
+                                    "general": "后端开发",
+                                    "hardware": "RTX 4090",
+                                    "software": ["PostgreSQL 18"],
+                                    "skill": ["Python"],
+                                    "preference": "简洁",
+                                },
+                                ensure_ascii=False,
+                            )
+                            return {
+                                "raw": SimpleNamespace(content=bad_json),
+                                "parsed": None,
+                                "parsing_error": ValueError("hardware must be a list of strings"),
+                            }
+                        # 第 2 次：收到纠错提示后返回通过 Pydantic Schema 的实例
+                        valid_obj = schema_cls.model_validate(
+                            {
+                                "general": "后端开发",
+                                "hardware": ["RTX 4090"],
+                                "software": ["PostgreSQL 18"],
+                                "skill": ["Python"],
+                                "preference": "简洁",
+                            }
+                        )
+                        return {
+                            "raw": SimpleNamespace(content=valid_obj.model_dump_json()),
+                            "parsed": valid_obj,
+                            "parsing_error": None,
+                        }
+
+                return _Runner()
+
+        res = profile_service.run_profile_extraction(
+            self.settings,
+            self.user_a,
+            chat_model=StructuredChatModel(),
+        )
+        self.assertEqual(res["status"], "pending_review")
+        self.assertEqual(len(bound_calls), 1)
+        self.assertEqual(bound_calls[0]["method"], "json_mode")
+        self.assertTrue(bound_calls[0]["include_raw"])
+        # 第 2 次调用应包含纠错反馈消息
+        self.assertEqual(len(invocations), 2)
+        self.assertGreater(len(invocations[1]), len(invocations[0]))
+        self.assertIn("hardware", invocations[1][-1].content)
+
+        run = res["run"]
+        self.assertTrue(run["model_config"]["schema_constrained"])
+        self.assertEqual(run["model_config"]["schema_method"], "json_mode")
+        self.assertEqual(run["model_config"]["validation_retries"], 1)
+        self.assertEqual(run["proposed_profile"]["hardware"], ["RTX 4090"])
+
 
 if __name__ == "__main__":
     unittest.main()

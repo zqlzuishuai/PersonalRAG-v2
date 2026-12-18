@@ -293,3 +293,38 @@ class ProfilePromptsTests(unittest.TestCase):
         self.assertEqual(guarded["software"], ["Docker"])
         self.assertEqual(guarded["preference"], "锁定偏好")
         self.assertNotIn("skill", guarded)
+
+
+class ProfileSchemaConstraintTests(unittest.TestCase):
+    def test_build_and_validate_dynamic_pydantic_schema(self):
+        from pydantic import ValidationError
+        from profile_prompts import (
+            DEFAULT_DIMENSIONS,
+            build_profile_output_schema,
+            format_schema_repair_message,
+            validate_profile_output_schema,
+        )
+
+        schema_cls = build_profile_output_schema(DEFAULT_DIMENSIONS)
+        valid_payload = {
+            "general": "全栈工程师",
+            "hardware": ["RTX 4090", "rtx 4090"],
+            "software": ["PostgreSQL 18"],
+            "skill": ["Python"],
+            "preference": "简洁",
+            "ignored_extra_key": "should-be-dropped",
+        }
+        cleaned = validate_profile_output_schema(valid_payload, DEFAULT_DIMENSIONS, schema_cls)
+        self.assertEqual(cleaned["hardware"], ["RTX 4090"])
+        self.assertNotIn("ignored_extra_key", cleaned)
+
+        # 类型不匹配（list 维度给了字符串）必须抛出 ValidationError
+        with self.assertRaises(ValidationError) as ctx:
+            validate_profile_output_schema(
+                {**valid_payload, "hardware": "not-a-list"},
+                DEFAULT_DIMENSIONS,
+                schema_cls,
+            )
+        repair = format_schema_repair_message(ctx.exception, DEFAULT_DIMENSIONS)
+        self.assertIn("hardware", repair)
+        self.assertIn("Schema", repair)

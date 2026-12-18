@@ -7,6 +7,7 @@ from typing import Any
 
 from langchain_core.messages import BaseMessage
 from langchain_core.prompts import ChatPromptTemplate
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 BUILTIN_DIMENSION_KEYS: tuple[str, ...] = (
     "general",
@@ -482,11 +483,8 @@ def _try_load_json_dict(candidate: str) -> dict[str, Any] | None:
     return None
 
 
-def parse_llm_profile_json(
-    raw_text: str,
-    dimensions: list[dict],
-) -> dict[str, str | list[str]]:
-    """Parse LLM profile JSON output with reasoning/fence stripping and balanced-brace fallback."""
+def _extract_json_dict_from_text(raw_text: str) -> dict:
+    """Extract a raw JSON object dict from LLM output with reasoning/fence stripping."""
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise ValueError("LLM response is empty")
 
@@ -504,14 +502,91 @@ def parse_llm_profile_json(
     for block in search_pool:
         parsed = _try_load_json_dict(block)
         if parsed is not None:
-            return normalize_profile_data(parsed, dimensions)
+            return parsed
 
         for slice_text in _iter_balanced_brace_slices(block):
             parsed = _try_load_json_dict(slice_text)
             if parsed is not None:
-                return normalize_profile_data(parsed, dimensions)
+                return parsed
 
     raise ValueError("Failed to parse valid JSON object from LLM response")
+
+
+def parse_llm_profile_json(
+    raw_text: str,
+    dimensions: list[dict],
+) -> dict[str, str | list[str]]:
+    """Parse LLM profile JSON output with reasoning/fence stripping and balanced-brace fallback."""
+    parsed = _extract_json_dict_from_text(raw_text)
+    return normalize_profile_data(parsed, dimensions)
+
+
+def build_profile_output_schema(dimensions: list[dict]) -> type[BaseModel]:
+    """Dynamically construct a strict Pydantic BaseModel schema for enabled profile dimensions."""
+    enabled = _enabled_dimensions(dimensions)
+    if not enabled:
+        raise ValueError("at least one enabled dimension is required to build profile schema")
+
+    fields: dict[str, tuple[Any, Any]] = {}
+    for d in enabled:
+        key = d["key"]
+        label = d.get("label") or key
+        guide = d.get("description") or ""
+        desc = f"{label}: {guide}".strip(": ")
+        if d["value_type"] == "text":
+            fields[key] = (str, Field(..., description=desc))
+        else:
+            fields[key] = (list[str], Field(..., description=desc))
+
+    return create_model(
+        "UserProfileExtractionOutput",
+        __config__=ConfigDict(extra="ignore"),
+        **fields,
+    )
+
+
+def format_validation_error_summary(error: Exception | str) -> str:
+    """Format Pydantic ValidationError or parse error into concise field-level feedback."""
+    if isinstance(error, ValidationError):
+        lines: list[str] = []
+        for err in error.errors()[:8]:
+            loc = ".".join(str(part) for part in err.get("loc", ())) or "<root>"
+            msg = err.get("msg") or "invalid value"
+            lines.append(f"- 字段 `{loc}`: {msg}")
+        return "\n".join(lines) or "JSON 结构不符合 Schema 约束"
+    return str(error).strip()[:300] or "输出不是合法 JSON 对象"
+
+
+def validate_profile_output_schema(
+    raw_output: BaseModel | dict | str,
+    dimensions: list[dict],
+    schema_cls: type[BaseModel] | None = None,
+) -> dict[str, str | list[str]]:
+    """Strictly validate LLM output against the dynamic Pydantic schema, then normalize."""
+    target_schema = schema_cls or build_profile_output_schema(dimensions)
+    if isinstance(raw_output, BaseModel):
+        payload: dict[str, Any] = raw_output.model_dump()
+    elif isinstance(raw_output, dict):
+        payload = raw_output
+    elif isinstance(raw_output, str):
+        payload = _extract_json_dict_from_text(raw_output)
+    else:
+        raise ValueError("LLM structured output must be a JSON object or schema model")
+
+    validated = target_schema.model_validate(payload)
+    return normalize_profile_data(validated.model_dump(), dimensions)
+
+
+def format_schema_repair_message(error: Exception | str, dimensions: list[dict]) -> str:
+    """Build a follow-up repair instruction for the LangChain validation retry loop."""
+    summary = format_validation_error_summary(error)
+    schema_example = _build_json_schema_example(dimensions)
+    return (
+        "你上一次的输出未通过严格 Schema 校验，具体错误如下：\n"
+        f"{summary}\n\n"
+        "请严格修正并仅输出一个合法的 JSON 对象，必须包含且仅包含以下启用维度键，且每个字段类型完全匹配：\n"
+        f"{schema_example}"
+    )
 
 
 def apply_profile_guards(

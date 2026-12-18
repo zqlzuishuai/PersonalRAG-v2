@@ -4,10 +4,12 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID
 
+from langchain_core.messages import AIMessage, HumanMessage
 from psycopg import Error as PsycopgError
 from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ValidationError
 
 from answering import create_chat_model
 from config import Settings
@@ -21,13 +23,17 @@ from documents import (
 from profile_packing import SourceDocInput, pack_documents_for_extraction
 from profile_prompts import (
     apply_profile_guards,
+    build_profile_output_schema,
     compute_semantic_config_hash,
     format_batch_extract_messages,
     format_profile_merge_messages,
+    format_schema_repair_message,
+    format_validation_error_summary,
     normalize_profile_data,
     parse_llm_profile_json,
     validate_dimensions,
     validate_extra_instructions,
+    validate_profile_output_schema,
 )
 
 _MIN_INPUT_TOKENS = 4000
@@ -36,6 +42,7 @@ _MAX_FILTER_ITEMS = 100
 _MAX_PROVIDER_LEN = 100
 _MAX_TAG_LEN = 50
 _MAX_LIST_LIMIT = 100
+_MAX_SCHEMA_VALIDATION_RETRIES = 2
 
 _CONFIG_COLUMNS = (
     "user_id, enabled, source_types, provider_filters, folder_ids, tag_filters, "
@@ -856,6 +863,104 @@ def _load_readable_source_docs(
     return readable_rows, source_docs
 
 
+def _build_structured_runner(
+    model: Any,
+    schema_cls: type[BaseModel],
+) -> tuple[Any, bool, str]:
+    """优先绑定 LangChain with_structured_output(json_mode + include_raw)，不兼容时优雅降级。"""
+    with_structured = getattr(model, "with_structured_output", None)
+    if callable(with_structured):
+        try:
+            return (
+                with_structured(schema_cls, method="json_mode", include_raw=True),
+                True,
+                "json_mode",
+            )
+        except (TypeError, NotImplementedError, ValueError):
+            try:
+                return with_structured(schema_cls, include_raw=True), True, "default"
+            except (TypeError, NotImplementedError, ValueError):
+                pass
+    return model, False, "fallback_validate"
+
+
+def _invoke_with_schema_validation(
+    model: Any,
+    messages: list[Any],
+    dimensions: list[dict[str, Any]],
+    schema_cls: type[BaseModel],
+    *,
+    max_retries: int = _MAX_SCHEMA_VALIDATION_RETRIES,
+) -> tuple[dict[str, str | list[str]], bool, str, int]:
+    """执行 LangChain Schema 约束调用与自动纠错校验闭环。
+
+    当模型输出违反 Pydantic Schema（非 JSON、缺键、多余未启用键或类型错误）时，
+    将具体字段级错误摘要作为反馈追问模型修正，最多重试 max_retries 次。
+    """
+    runner, schema_constrained, schema_method = _build_structured_runner(model, schema_cls)
+    conversation = list(messages)
+    retries = 0
+
+    for attempt in range(max_retries + 1):
+        raw_resp = runner.invoke(conversation)
+        raw_text_for_feedback = ""
+
+        try:
+            if (
+                schema_constrained
+                and isinstance(raw_resp, dict)
+                and ("raw" in raw_resp or "parsed" in raw_resp or "parsing_error" in raw_resp)
+            ):
+                raw_msg = raw_resp.get("raw")
+                parsed_obj = raw_resp.get("parsed")
+                parsing_err = raw_resp.get("parsing_error")
+                if raw_msg is not None:
+                    try:
+                        raw_text_for_feedback = _extract_response_text(raw_msg)
+                    except TypeError:
+                        if parsed_obj is None:
+                            raise
+                if parsing_err is None and parsed_obj is not None:
+                    validated = validate_profile_output_schema(parsed_obj, dimensions, schema_cls)
+                    return validated, schema_constrained, schema_method, retries
+                if raw_text_for_feedback:
+                    validated = validate_profile_output_schema(
+                        raw_text_for_feedback,
+                        dimensions,
+                        schema_cls,
+                    )
+                    return validated, schema_constrained, schema_method, retries
+                if isinstance(parsing_err, Exception):
+                    raise parsing_err
+                raise ValueError("Structured output returned empty parsed payload")
+
+            if isinstance(raw_resp, BaseModel):
+                validated = validate_profile_output_schema(raw_resp, dimensions, schema_cls)
+                return validated, schema_constrained, schema_method, retries
+
+            raw_text_for_feedback = _extract_response_text(raw_resp)
+            validated = validate_profile_output_schema(
+                raw_text_for_feedback,
+                dimensions,
+                schema_cls,
+            )
+            return validated, schema_constrained, schema_method, retries
+        except (ValidationError, ValueError) as exc:
+            if attempt >= max_retries:
+                raise ValueError(
+                    f"模型输出经 {max_retries + 1} 次尝试仍未通过 Schema 校验: "
+                    f"{format_validation_error_summary(exc)}"
+                ) from exc
+            retries += 1
+            if raw_text_for_feedback:
+                conversation.append(AIMessage(content=raw_text_for_feedback[:2000]))
+            conversation.append(
+                HumanMessage(content=format_schema_repair_message(exc, dimensions))
+            )
+
+    raise ValueError("模型输出未通过 Schema 校验")
+
+
 def _execute_extraction_pipeline(
     settings: Settings,
     cfg: dict[str, Any],
@@ -864,7 +969,7 @@ def _execute_extraction_pipeline(
     *,
     chat_model=None,
 ) -> tuple[dict[str, Any], dict[str, str | list[str]], dict[str, str | list[str]]]:
-    """在事务外执行三层打包、批量提取、条件合并及代码层硬护栏。"""
+    """在事务外执行三层打包、Schema 约束提取与校验闭环、条件合并及代码层硬护栏。"""
     batches = pack_documents_for_extraction(
         source_docs,
         max_input_tokens=cfg["max_input_tokens"],
@@ -874,6 +979,7 @@ def _execute_extraction_pipeline(
         raise _NoReadableSourceDocumentsError("打包后的提取批次为空")
 
     dimensions: list[dict[str, Any]] = cfg["dimensions"]
+    schema_cls = build_profile_output_schema(dimensions)
     extra_instructions: str = cfg["extra_instructions"]
     current_profile_data: dict[str, Any] = dict(profile_row["profile_data"] or {})
     locked_keys: list[str] = list(profile_row["locked_keys"] or [])
@@ -891,13 +997,24 @@ def _execute_extraction_pipeline(
         "batches": len(batches),
         "total_tokens": sum(batch.token_count for batch in batches),
         "merge_called": False,
+        "schema_constrained": False,
+        "schema_method": "fallback_validate",
+        "validation_retries": 0,
     }
 
     candidates: list[dict[str, str | list[str]]] = []
     for batch in batches:
         messages = format_batch_extract_messages(dimensions, extra_instructions, batch.payload)
-        raw_resp = model.invoke(messages)
-        candidates.append(parse_llm_profile_json(_extract_response_text(raw_resp), dimensions))
+        parsed_candidate, used_schema, schema_method, retry_count = _invoke_with_schema_validation(
+            model,
+            messages,
+            dimensions,
+            schema_cls,
+        )
+        model_config_data["schema_constrained"] = used_schema
+        model_config_data["schema_method"] = schema_method
+        model_config_data["validation_retries"] += retry_count
+        candidates.append(parsed_candidate)
 
     extracted_delta = _combine_batch_candidates(candidates, dimensions)
     has_existing_profile = _has_non_empty_profile_values(current_profile_data, dimensions)
@@ -911,9 +1028,16 @@ def _execute_extraction_pipeline(
             rejected_items=rejected_items,
             locked_keys=locked_keys,
         )
-        merge_resp = model.invoke(merge_messages)
-        merged_raw = parse_llm_profile_json(_extract_response_text(merge_resp), dimensions)
+        merged_raw, used_schema, schema_method, retry_count = _invoke_with_schema_validation(
+            model,
+            merge_messages,
+            dimensions,
+            schema_cls,
+        )
         model_config_data["merge_called"] = True
+        model_config_data["schema_constrained"] = used_schema
+        model_config_data["schema_method"] = schema_method
+        model_config_data["validation_retries"] += retry_count
     else:
         merged_raw = candidates[0]
 
