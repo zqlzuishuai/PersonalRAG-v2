@@ -6,6 +6,7 @@ import DocumentReader from '../components/DocumentReader.vue'
 import OriginalEditor from '../components/OriginalEditor.vue'
 import WorkOverlay from '../components/WorkOverlay.vue'
 import AppIcon from '../components/AppIcon.vue'
+import { formatSourceMetadata, sourceTypeLabel } from '../data/sourceType.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -13,6 +14,7 @@ const endpoint = computed(() => '/api/documents/' + encodeURIComponent(route.par
 const libraryLink = computed(() => ({ path: '/library', query: { folder: route.query.folder, scope: route.query.scope } }))
 const fromSearch = computed(() => route.query.from === 'search')
 const document = ref(null)
+const sourceMetadataItems = computed(() => formatSourceMetadata(document.value?.metadata))
 const historicalVersionId = computed(() => {
   const id = route.query.version
   return typeof id === 'string' && id && id !== document.value?.latest_version_id ? id : null
@@ -423,6 +425,14 @@ function localTime(value) {
       <template v-if="document">
         <h1>{{ document.title }}</h1>
         <dl class="detail-meta">
+          <div>
+            <dt>来源类型</dt>
+            <dd>{{ sourceTypeLabel(document.source_type) }}</dd>
+          </div>
+          <div v-for="item in sourceMetadataItems" :key="item.label">
+            <dt>{{ item.label }}</dt>
+            <dd>{{ item.value }}</dd>
+          </div>
           <div v-if="document.updated_at">
             <dt>更新于</dt>
             <dd><time :datetime="document.updated_at">{{ localTime(document.updated_at) }}</time></dd>

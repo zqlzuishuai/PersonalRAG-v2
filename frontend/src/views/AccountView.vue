@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '../components/AppIcon.vue'
 import {
@@ -50,8 +50,9 @@ const tokenError = ref('')
 const tokenNotice = ref('')
 const freshToken = ref('')
 const confirmAction = ref('') // '' | 'rotate' | 'revoke'
-const copiedKind = ref('')
+const copiedKind = ref('') // '' | 'endpoint' | 'ingest' | 'token' | 'config'
 const copyError = ref('')
+let copyTimer = null
 
 // 修改登录密码表单状态
 const currentPassword = ref('')
@@ -312,8 +313,10 @@ async function copyText(kind, value) {
   try {
     await globalThis.navigator.clipboard.writeText(value)
     copiedKind.value = kind
-    setTimeout(() => {
+    if (copyTimer) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
       if (copiedKind.value === kind) copiedKind.value = ''
+      copyTimer = null
     }, 2000)
   } catch {
     copyError.value = kind
@@ -356,6 +359,12 @@ async function submitPasswordChange() {
 }
 
 onMounted(loadAccount)
+onBeforeUnmount(() => {
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+})
 </script>
 
 <template>
@@ -452,9 +461,26 @@ onMounted(loadAccount)
             <dd><code>{{ account.mcp_endpoint }}</code><br />
               <button type="button" class="endpoint-copy" @click="copyText('endpoint', account.mcp_endpoint)">
                 <AppIcon :name="copiedKind === 'endpoint' ? 'check' : 'copy'" :size="14" />
-                {{ copiedKind === 'endpoint' ? '已复制' : '复制地址' }}
+                {{ copiedKind === 'endpoint' ? '已复制' : '复制 MCP 地址' }}
               </button>
               <p v-if="copyError === 'endpoint'" role="alert">请手动复制地址。</p>
+            </dd>
+          </div>
+          <div>
+            <dt>外部同步接入地址</dt>
+            <dd class="actions">
+              <code v-if="account.ingest_endpoint">{{ account.ingest_endpoint }}</code>
+              <span v-else>未配置</span>
+              <button
+                v-if="account.ingest_endpoint"
+                type="button"
+                class="endpoint-copy"
+                @click="copyText('ingest', account.ingest_endpoint)"
+              >
+                <AppIcon :name="copiedKind === 'ingest' ? 'check' : 'copy'" :size="14" />
+                <span>{{ copiedKind === 'ingest' ? '已复制地址' : '复制地址' }}</span>
+              </button>
+              <p v-if="copyError === 'ingest'" role="alert">请手动复制地址。</p>
             </dd>
           </div>
           <div>
@@ -467,7 +493,7 @@ onMounted(loadAccount)
           <div class="mcp-write-copy">
             <strong id="mcp-write-label">允许 MCP 写入资料</strong>
             <small id="mcp-write-desc">
-              开启后，客户端可上传、移动、重命名和删除资料。仅需检索时请保持关闭。
+              开启后，使用同一枚个人 <code>prk_...</code> 令牌即可同时调用 MCP 写入工具（创建、移动、重命名或删除文件夹与文档）与外部插件同步接口（<code>/api/ingest/*</code>）；关闭后仅开放只读检索与查看工具，变更即时生效。
             </small>
             <p v-if="writeError" class="error" role="alert">{{ writeError }}</p>
             <p v-else-if="writeNotice" class="success-note" role="status">{{ writeNotice }}</p>
@@ -552,7 +578,7 @@ onMounted(loadAccount)
               </button>
             </div>
             <pre class="code-block"><code>{{ mcpClientSnippet }}</code></pre>
-            <p v-if="copyError && copyError !== 'endpoint'" role="alert">自动复制失败，请手动选中复制。</p>
+            <p v-if="copyError && copyError !== 'endpoint' && copyError !== 'ingest'" role="alert">自动复制失败，请手动选中复制。</p>
             <button type="button" @click="freshToken = tokenNotice = copyError = ''">已保存，关闭明文</button>
           </div>
           <p v-else class="page-description">

@@ -68,6 +68,9 @@ class FrontendStaticTests(unittest.TestCase):
                     self.assertEqual(client.get('/assets/rhine/sample.txt').text, 'fixture')
                     self.assertEqual(client.get('/login').status_code, 200)
                     self.assertEqual(client.get('/chat').status_code, 200)
+                    profile_page = client.get('/profile')
+                    self.assertEqual(profile_page.status_code, 200)
+                    self.assertIn('<div id="app"></div>', profile_page.text)
                     self.assertEqual(client.get('/api/unknown').status_code, 404)
         finally:
             if previous:

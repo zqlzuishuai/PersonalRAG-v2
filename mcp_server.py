@@ -37,6 +37,7 @@ from folder import (
     soft_delete_folder_tree,
 )
 from knowledge_service import fetch_knowledge, search_knowledge
+from profile_service import get_published_user_profile
 
 
 READ_ONLY_TOOLS = frozenset({
@@ -48,6 +49,7 @@ READ_ONLY_TOOLS = frozenset({
     "rag_list_deleted_documents",
     "rag_get_document",
     "rag_list_versions_document",
+    "rag_get_user_profile",
 })
 
 
@@ -494,6 +496,25 @@ def create_app(settings: Settings) -> ASGIApp:
             limit,
             offset
         )
+
+    @mcp.tool()
+    async def rag_get_user_profile() -> dict[str, Any]:
+        """获取当前用户的正式个人画像（仅返回已生效画像与更新时间）
+
+        Returns:
+            dict: 包含 profile_data 与 updated_at 的只读个人画像
+        """
+        user_id = get_current_user_id()
+        result = await asyncio.to_thread(
+            get_published_user_profile,
+            settings,
+            user_id,
+        )
+        updated_at = result.get("updated_at")
+        return {
+            "profile_data": dict(result.get("profile_data") or {}),
+            "updated_at": updated_at.isoformat() if hasattr(updated_at, "isoformat") else updated_at,
+        }
 
 
     http_app = mcp.streamable_http_app(

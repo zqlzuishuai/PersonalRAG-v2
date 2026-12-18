@@ -345,7 +345,6 @@ test('AccountView loads account profile, generates and revokes MCP token, and ch
     globalThis.fetch = previousFetch
   }
 })
-
 test('sidebar and account share a load; a late response cannot restore a signed-out profile', async () => {
   const { accountProfile, clearAccountProfile, loadAccountProfile } = await import('../src/data/accountProfile.js')
   const original = globalThis.fetch

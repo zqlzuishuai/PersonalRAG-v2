@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import UUID
@@ -67,12 +68,42 @@ class MCPWritePermissionsTests(unittest.IsolatedAsyncioTestCase):
         search.assert_called_once_with(self.settings, self.user_id, "test", top_k=5)
         self.connection.execute.assert_not_called()
 
+    async def test_get_user_profile_read_tool_does_not_require_write_permission(self):
+        updated_at = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+        with patch(
+            "mcp_server.get_published_user_profile",
+            return_value={
+                "profile_data": {"general": "Backend engineer", "skill": ["Python"]},
+                "updated_at": updated_at,
+            },
+        ) as get_profile:
+            result = await self.mcp.call_tool("rag_get_user_profile", {})
+        get_profile.assert_called_once_with(self.settings, self.user_id)
+        self.connection.execute.assert_not_called()
+        self.assertEqual(
+            result.structured_content,
+            {
+                "profile_data": {"general": "Backend engineer", "skill": ["Python"]},
+                "updated_at": updated_at.isoformat(),
+            },
+        )
+
+        with patch(
+            "mcp_server.get_published_user_profile",
+            return_value={"profile_data": {}, "updated_at": None},
+        ):
+            empty_result = await self.mcp.call_tool("rag_get_user_profile", {})
+        self.assertEqual(
+            empty_result.structured_content,
+            {"profile_data": {}, "updated_at": None},
+        )
+
     async def test_read_only_tool_discovery_hides_all_write_tools(self):
         by_name = {tool.name: tool for tool in await self.mcp.list_tools()}
         self.assertEqual(set(by_name), {
             "rag_search", "rag_fetch", "rag_list_folders", "rag_list_deleted_folders",
             "rag_list_documents", "rag_list_deleted_documents", "rag_get_document",
-            "rag_list_versions_document",
+            "rag_list_versions_document", "rag_get_user_profile",
         })
         self.assertIn("当前账号为只读", by_name["rag_search"].description)
 
@@ -134,4 +165,5 @@ class MCPHostTests(unittest.TestCase):
                 self.assertEqual(listing.status_code, 200, listing.text)
                 tools = {tool["name"] for tool in listing.json()["result"]["tools"]}
                 self.assertIn("rag_search", tools)
+                self.assertIn("rag_get_user_profile", tools)
                 self.assertNotIn("rag_upload_bytes", tools)

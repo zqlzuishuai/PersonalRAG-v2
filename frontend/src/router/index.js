@@ -7,6 +7,7 @@ import LibraryView from '../views/LibraryView.vue'
 
 import TrashView from '../views/TrashView.vue'
 import SearchView from '../views/SearchView.vue'
+import ProfileView from '../views/ProfileView.vue'
 
 export const workspaceUserId = shallowRef(null)
 
@@ -43,6 +44,7 @@ const router = createRouter({
     { path: '/search', component: SearchView, beforeEnter: requireSession },
     { path: '/chat', component: () => import('../views/ChatView.vue'), beforeEnter: requireSession },
     { path: '/trash', component: TrashView, beforeEnter: requireSession },
+    { path: '/profile', component: ProfileView, beforeEnter: requireSession },
     { path: '/documents/:documentId', name: 'document', component: () => import('../views/DocumentView.vue'), beforeEnter: requireSession },
   ],
 })

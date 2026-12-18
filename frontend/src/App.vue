@@ -26,6 +26,7 @@ const navigation = [
   { path: '/search', label: '正文检索', code: 'RETRIEVAL', icon: 'search' },
   { path: '/chat', label: '知识问答', code: 'ASK', icon: 'spark' },
   { path: '/trash', label: '回收站', code: 'RECOVERY', icon: 'trash' },
+  { path: '/profile', label: '用户画像', code: 'PROFILE', icon: 'spark' },
 ]
 // 顶部面包屑当前项：点击左下角账号入口进入 /account 时单独显示「个人中心」
 const current = computed(() => {
